@@ -282,8 +282,10 @@ Each ends with a measurement against every device alone, on the Ryzen 7
    cache on both sides. Then layers split across GPUs, for models larger
    than one.
 
-inferena gets heteroneura as an engine after milestone 2, so that every
-plan is a row beside each device alone.
+inferena gets heteroneura as an engine, so that every plan is a row
+beside each device alone, once Meganeura's PR #484 and npu's #65 and #66
+are merged: inferena pins both libraries by revision, and heteroneura
+needs revisions that have them.
 
 ### Milestone 1, measured
 
