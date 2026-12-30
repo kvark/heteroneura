@@ -1,7 +1,7 @@
 # Plan
 
 Written 2026-12-29. Milestone 1 is done and measured, milestone 2 but for
-its two pairs of models, and milestone 5, all on 2026-12-30. Every number says where it
+its two pairs of models, and milestones 4 and 5, all on 2026-12-30. Every number says where it
 comes from and whether it was measured.
 
 ## What this is
@@ -38,7 +38,7 @@ knows about two devices lives here.
 | Grain | Verdict | Why |
 |---|---|---|
 | Whole models or stages on a device each, running at once | First | No cuts inside a model; the devices overlap in time |
-| Batches or replicas split across devices | Second | Throughput adds up for compute-bound work, with only a queue |
+| Batches or replicas split across devices | Second, and only between devices of like speed | Measured in milestone 4: beside a device many times faster, a replica costs more than it adds |
 | Layers split across GPUs | For capacity only | Fits a model larger than one GPU's memory; not faster |
 | A device per operation inside one graph | Not planned | This is the cost model npu removed |
 
@@ -175,6 +175,19 @@ plan.place(&placement, &devices)?;                  // an error on a machine
 let mut pipeline = plan.build()?;                   // with other devices
 ```
 
+And one graph on several devices, with inputs dealt between them, from
+milestone 4:
+
+```rust
+let on = [(devices.gpu(0)?, f16), (devices.gpu(1)?, f16)];
+let mut replicas = Replicas::new("encoder", &graph, &on)?;
+replicas.set_parameter("w", &w)?;                   // in every replica
+let shares = replicas.rates("mel", &mel, seconds)?; // runs of each, at once
+let dealt = replicas.run("mel", &stretches, &Deal::Shares(shares))?;
+dealt.outputs[7];                                   // of input 7, which ran
+dealt.replicas[7];                                  // on this replica
+```
+
 A device computes in the precisions it lists, the first by default: a GPU
 in `f32` or `f16`, the NPU in `bf16` or `int8`, the CPU in `f32`, `bf16` or
 `int8`. Any other is an error, as is an operation the device has none of,
@@ -251,11 +264,15 @@ Each ends with a measurement against every device alone, on the Ryzen 7
    where an import fails. Needs Meganeura's buffers at offsets. Done when
    milestone 2's plans run with no copy on this machine, and the same plans
    still run where sharing is refused.
-4. **Replicas.** One stage compiled for several devices and a queue of
-   inputs between them: ResNet-50 images, and the first plan for several
-   GPUs.
-5. **Measured placement.** Done 2026-12-30, before milestones 3 and 4,
-   which wait: see below. `Plan::measure` times the work of the plan
+4. **Replicas.** Done 2026-12-30, after milestone 5. `Replicas` is one
+   graph compiled for several devices, and inputs dealt between them by
+   shares that are measured, so that an input has the same replica in
+   every run, or to the first that is free, where the caller asks for
+   that. Measured below on ResNet-50 and on Whisper's encoder. Two GPUs
+   are a GPU and llvmpipe here: a machine with two real ones has yet to
+   run it.
+5. **Measured placement.** Done 2026-12-30, before milestones 3 and 4:
+   see below. `Plan::measure` times the work of the plan
    under every placement that the candidates of its stages allow, and
    each stage alone on each candidate, and what it returns prints as the
    placement it found with the times. A saved placement is what runs
@@ -439,9 +456,47 @@ With the encoder of Whisper-tiny beside two such stages, it is on the GPU
 in all of the 9 fastest placements, at 65 ms a run with the tokens on the
 CPU or the NPU, 71.5 with one of them on the GPU too, and 78.5 with both.
 
-Milestones 3 and 4 wait. Shared memory saves 4% of the one plan measured
-with a link, and needs buffers at offsets of an import from Meganeura.
-Replicas need the choice below, of who gets which input.
+Milestone 3 waits. Shared memory saves 4% of the one plan measured with a
+link, and needs buffers at offsets of an import from Meganeura.
+
+### Milestone 4, measured
+
+Same machine and day, `cargo run --release --example replicas`. Inputs a
+second, each replica alone and then all at once, dealt by the shares that
+3 seconds of all of them running gave, and to the first that is free:
+
+| Model | Replicas | Each alone | By shares | First free | Of the best alone |
+|---|---|---|---|---|---|
+| Whisper-tiny's encoder, 30 s of audio | GPU `f16`, NPU `bf16` | 15.8, 2.5 | 16.4 | 16.3 | 1.04 |
+| | GPU `f16`, NPU `bf16`, CPU `f32` | 15.8, 2.5, 2.0 | 14.6 | 15.3 | 0.92 to 0.97 |
+| | NPU `bf16`, CPU `f32` | 2.5, 2.0 | 2.80 | 2.79 | 1.14 |
+| ResNet-50, an image | GPU `f16`, llvmpipe `f32` | 68.5, 2.9 | 64.3 | 63.6 | 0.94 |
+| | GPU `f16`, NPU `bf16`, CPU `int8` | 68.7, 0.9, 0.9 | 46.6 | 46.1 | 0.68 |
+
+- **Replicas do not pay on this machine.** The GPU runs the encoder 6
+  times as fast as the NPU and ResNet-50 75 times as fast: what a slow
+  replica adds is less than what it takes from the GPU, in the cores that
+  feed it and the memory they share. Only the NPU beside the GPU adds
+  anything, 4%. Devices of like speed do add up: the NPU and the CPU on
+  the encoder here, 14%, and on a token in milestone 2, 61%. The case
+  replicas are for, two GPUs of a kind, is not on this machine.
+- **Shares cost nothing against the first free.** The two differ by less
+  than the runs do, and by shares an input goes to the same replica in
+  every run, with the same values out, which the example checks. So
+  shares are what the rules ask for, and the first free is there for a
+  caller who says so. Shares are counts of runs with every replica at
+  work, not times alone: milestone 5 says why.
+- **A slow replica ends late.** The run is over when its slowest replica
+  is, and a replica that takes a second for an input holds the end by up
+  to that. Few inputs and a slow replica are worse than no replica.
+- **Convolutions are slow in `npu`.** ResNet-50 takes 1.1 seconds an image
+  on the NPU and on the CPU alike, and a third of that on llvmpipe, which
+  is the same cores through Meganeura. The NPU leaves all 53 convolutions
+  of this graph to the CPU, so its replica is a second one of the CPU.
+
+`Replicas` stands beside `Plan` and is not a stage of one: a plan whose
+stage has replicas needs a queue between stages, which nothing here asks
+for yet.
 
 ## Open questions
 

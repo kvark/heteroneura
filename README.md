@@ -35,6 +35,8 @@ let logits = pipeline.stage_mut(decoder).output(0)?;
   depend on it, and two runs of one plan give the same result.
 - **Stages overlap.** Those that read nothing of each other run at once,
   each on its own device.
+- **Replicas.** One graph on several devices, with inputs dealt between
+  them by measured shares: an input has the same device in every run.
 - **Measured, not estimated.** `Plan::measure` times a plan under every
   placement its stages are offered, and the placement it finds is a text
   file: that file is what runs afterwards, on the machine it names.
@@ -58,6 +60,8 @@ cargo run --release --example at_once -- ~/models/SmolLM2-135M ~/models/whisper-
 cargo run --release --example link -- ~/models/whisper-tiny
 cargo run --release --example measure -- --save plan.txt ~/models/SmolLM2-135M ~/models/whisper-tiny
 cargo run --release --example measure -- --load plan.txt ~/models/SmolLM2-135M ~/models/whisper-tiny
+cargo run --release --example replicas -- ~/models/whisper-tiny gpu0:f16 npu:bf16
+cargo run --release --example replicas -- resnet50 gpu0:f16 gpu1:f32
 ```
 
 The model directories hold `model.safetensors` (and `tokenizer.json` for

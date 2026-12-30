@@ -141,3 +141,29 @@ pub fn median(times: &mut [f64]) -> f64 {
     times.sort_by(f64::total_cmp);
     times[times.len() / 2]
 }
+
+/// Weights for a graph with no file of them: values of a size that keeps
+/// what flows through a deep model in range, the same on every call.
+/// Times do not depend on them; results mean nothing.
+pub fn random_weights(graph: &Graph) -> Weights {
+    let mut seed = 1u32;
+    let mut weights = Weights::new();
+    for node in graph.nodes() {
+        let Op::Parameter { ref name } = node.op else {
+            continue;
+        };
+        let len = node.ty.num_elements();
+        // A matrix or a kernel has about as many inputs as outputs: the
+        // root of its size. Biases are small.
+        let scale = match name.ends_with("bias") {
+            true => 0.1,
+            false => (6.0 / (len as f32).sqrt()).sqrt(),
+        };
+        let data = (0..len).map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1 << 23) as f32 - 1.0) * scale
+        });
+        weights.push((name.clone(), data.collect()));
+    }
+    weights
+}

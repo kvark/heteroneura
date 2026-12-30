@@ -8,7 +8,8 @@
 //! [`Pipeline`] built from it runs them, at once where they read nothing of
 //! each other. [`Plan::measure`] times a plan on the devices its stages
 //! are offered, and the [`Placement`] it finds is text to save:
-//! [`Plan::place`] puts a plan where a saved one says.
+//! [`Plan::place`] puts a plan where a saved one says. [`Replicas`] are
+//! one graph on several devices, with inputs dealt between them.
 //!
 //! ```no_run
 //! use heteroneura::{Stage, StageOptions};
@@ -43,6 +44,7 @@ mod error;
 mod lower;
 mod placement;
 mod plan;
+mod replicas;
 mod stage;
 
 pub use device::{Device, DeviceKind, Devices, Precision, devices};
@@ -50,6 +52,7 @@ pub use error::Error;
 pub use meganeura::Graph;
 pub use placement::{Measured, Placed, Placement, Trial};
 pub use plan::{Input, Output, Pipeline, Plan, StageId};
+pub use replicas::{Deal, Dealt, Replicas};
 pub use stage::{HostOperation, Stage, StageOptions};
 
 /// Whether `graph` lowers to the operations of `npu`, which its NPU and
