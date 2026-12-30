@@ -1,7 +1,7 @@
 # Plan
 
-Written 2026-12-29. Milestone 1 is done and measured, and milestone 2 but
-for its two pairs of models, both on 2026-12-30. Every number says where it
+Written 2026-12-29. Milestone 1 is done and measured, milestone 2 but for
+its two pairs of models, and milestone 5, all on 2026-12-30. Every number says where it
 comes from and whether it was measured.
 
 ## What this is
@@ -162,6 +162,19 @@ pipeline.run_only(&[decoder])?;               // the next token
 let logits = pipeline.stage_mut(decoder).output(0)?;
 ```
 
+And the placement of a plan, measured once and saved, from milestone 5:
+
+```rust
+plan.candidate(decoder, &devices.cpu(), options);   // where else it may run
+let measured = plan.measure(20, prepare, Pipeline::run)?;
+std::fs::write("plan.txt", measured.to_string())?;  // the fastest placement,
+                                                    // and every time measured
+
+let placement: Placement = std::fs::read_to_string("plan.txt")?.parse()?;
+plan.place(&placement, &devices)?;                  // an error on a machine
+let mut pipeline = plan.build()?;                   // with other devices
+```
+
 A device computes in the precisions it lists, the first by default: a GPU
 in `f32` or `f16`, the NPU in `bf16` or `int8`, the CPU in `f32`, `bf16` or
 `int8`. Any other is an error, as is an operation the device has none of,
@@ -178,8 +191,8 @@ Mechanisms only, each a small PR to its library.
 | npu | Submit and wait as separate calls | Missing: `run` blocks |
 | npu | Import memory for states and inputs, next to `export` | Missing |
 | npu | Its PRs #57, #65 and #66 merged | Open; heteroneura builds on the branch of #66 |
-| npu | A session that runs again after the NPU was suspended | Missing, a bug: see below |
-| Meganeura | `Graph::decompose_where` public, for the lowering | On the local branch `decompose-where`, to be a PR |
+| npu | A session that runs again after the NPU was suspended | Missing, a bug: npu's issue #68, see below |
+| Meganeura | `Graph::decompose_where` public, for the lowering | Its PR #484, open; heteroneura builds on its branch `decompose-where` |
 | Meganeura | A session on a chosen GPU, by context | There: `SessionConfig::gpu` |
 | Meganeura | Submit and wait as separate calls | There: `step` and `wait` |
 | Meganeura | A wait that returns the failure of the device | Missing: `wait` logs it, `wait_checked` is private |
@@ -191,24 +204,28 @@ Mechanisms only, each a small PR to its library.
 | Meganeura | External buffers bound at offsets of one import | Missing (npu `PLAN.md` section 6, item 1) |
 | Meganeura | Choosing a GPU by API | There: `init_gpu_context_with(GpuOptions { device_id, .. })`, over `blade_graphics::Context::enumerate` |
 
-Two bugs found on the way, npu's to fix (measured 2026-12-30, branch of
-#66, XDNA of a 7840HS, Linux 7.0, `amdxdna` 0.7.0). Both end in "the NPU
-did not end its work in 10s", which heteroneura passes on as the error of
-the stage's run:
+Two bugs found on the way, npu's to fix (measured 2026-12-30, XDNA of a
+7840HS, Linux 7.0, `amdxdna` 0.7.0). Both end in "the NPU did not end its
+work in 10s", which heteroneura passes on as the error of the stage's run:
 
-- **A session does not outlive a suspend of the NPU.** The driver suspends
-  the NPU after 5 seconds without work (`power/autosuspend_delay_ms`). A
-  session that has run and then idles for longer never runs again, however
-  often it is asked. A product of 16 rows shows it: run, sleep 7 seconds,
-  run. A session that never ran before the suspend runs after it. Until
-  this is fixed a stage of the NPU has to be run every few seconds or built
-  again, and the `at_once` example does the first between its parts.
-- **Attention after a small sum.** A graph in which the NPU takes the sum
-  of a product and a bias broadcast by the CPU, of 8192 values or fewer,
-  and full attention reads that sum, does not end. Each operation alone
-  runs, and so does the graph with more values, where the sum stays on the
-  CPU. Whisper's encoder hits it below 64 positions of 192 values;
-  Whisper-tiny at its real size does not.
+- **A session does not outlive a suspend of the NPU** (npu's issue #68, on
+  its main too). The driver suspends the NPU after 5 seconds without work
+  (`power/autosuspend_delay_ms`). A session that has run and then idles
+  for longer never runs again, however often it is asked. The suspend
+  takes what npu's setup wrote to the array, and npu still believes the
+  array holds it: with the setup sent before every run, as an experiment,
+  the session runs again, 130 ms late. A session that never ran before the
+  suspend runs after it. Until this is fixed a stage of the NPU has to be
+  run every few seconds or built again: the `at_once` example does the
+  first between its parts, and `Plan::measure` builds every placement
+  anew.
+- **Attention after a small sum** (npu's issue #69, on the branch of its
+  PR #65 only). A graph in which the NPU takes the sum of a product and a
+  bias broadcast by the CPU, of 8192 values or fewer, and full attention
+  reads that sum, does not end. Without the bias it runs, and so does the
+  graph with more values, where the sum stays on the CPU, as it does at
+  every size on npu's main. Whisper's encoder hits it below 64 positions
+  of 192 values; Whisper-tiny at its real size does not.
 
 Until npu can say what its NPU takes before a session exists, heteroneura
 builds the session and reads `cpu_operations()`. A stage of the NPU that
@@ -237,9 +254,12 @@ Each ends with a measurement against every device alone, on the Ryzen 7
 4. **Replicas.** One stage compiled for several devices and a queue of
    inputs between them: ResNet-50 images, and the first plan for several
    GPUs.
-5. **Measured placement.** `Plan::measure` times each stage on each
-   candidate device and writes the plan it found, with the times. A saved
-   plan is what runs afterwards: measuring is a step the user asks for.
+5. **Measured placement.** Done 2026-12-30, before milestones 3 and 4,
+   which wait: see below. `Plan::measure` times the work of the plan
+   under every placement that the candidates of its stages allow, and
+   each stage alone on each candidate, and what it returns prints as the
+   placement it found with the times. A saved placement is what runs
+   afterwards (`Plan::place`): measuring is a step the user asks for.
 6. **State across devices.** A prompt on the NPU and decoding on the CPU,
    over one cache. Needs npu's import of memory, and one layout of the
    cache on both sides. Then layers split across GPUs, for models larger
@@ -376,6 +396,52 @@ What the numbers say:
   2.4 ms, against 62.8 ms for the encoder that wrote them: milestone 3
   can save 4% of this plan. It is worth more where a link is crossed for
   every token than where it is crossed once for every 30 seconds of audio.
+
+### Milestone 5, measured
+
+Same machine and day, `cargo run --release --example measure`: three
+stages that each decode a token of SmolLM2-135M, as three conversations
+in step, each offered the GPU in `f16`, the NPU in `int8` and the CPU in
+`int8`. 27 placements, 20 runs of each, measured in 57 seconds. The time
+of a run of all three, over the three orders of each kind of placement:
+
+| Stages on | A run, ms | From the times alone, ms |
+|---|---|---|
+| CPU, CPU, NPU | 15.55 to 15.79 | 13.1 |
+| NPU, NPU, CPU | 16.00 to 16.27 | 14.6 |
+| GPU, NPU, CPU | 16.15 to 16.44 | 8.6 |
+| NPU, NPU, GPU | 17.48 to 17.82 | 14.6 |
+| CPU, CPU, GPU | 18.20 to 18.58 | 13.1 |
+| GPU, GPU, and the NPU or the CPU | 19.60 to 20.26 | 17.2 |
+| CPU, CPU, CPU | 20.25 | 19.7 |
+| NPU, NPU, NPU | 23.58 | 21.9 |
+| GPU, GPU, GPU | 26.45 | 25.8 |
+
+A stage alone takes 8.6 ms on the GPU, 7.3 on the NPU and 6.6 on the CPU.
+The last column is what those give for a placement, with the stages of a
+device in turns and the devices at once.
+
+- **The times of stages alone rank the placements wrongly.** They put a
+  stage on each device first, at 8.6 ms: it is third, at 16.2. Two stages
+  on the CPU and one on the NPU are the fastest, and the GPU is in none
+  of the first two. Devices at once are what a plan is for, and devices
+  at once are not devices alone: `measure` times placements, and gives
+  the times alone beside them only to be read.
+- **Every placement is built and fed.** The count is the product of the
+  counts of candidates, 2 seconds each here. A plan of many stages has to
+  be offered fewer candidates: a search that prunes is not written.
+- **The file is the plan.** `measure --save` wrote it, and `measure
+  --load` ran it at 15.1 ms with no measuring. Each line has what its
+  device is, and a file for another NPU is an error on this machine, not
+  a run on whatever is called `npu` here.
+
+With the encoder of Whisper-tiny beside two such stages, it is on the GPU
+in all of the 9 fastest placements, at 65 ms a run with the tokens on the
+CPU or the NPU, 71.5 with one of them on the GPU too, and 78.5 with both.
+
+Milestones 3 and 4 wait. Shared memory saves 4% of the one plan measured
+with a link, and needs buffers at offsets of an import from Meganeura.
+Replicas need the choice below, of who gets which input.
 
 ## Open questions
 

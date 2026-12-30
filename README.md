@@ -35,6 +35,9 @@ let logits = pipeline.stage_mut(decoder).output(0)?;
   depend on it, and two runs of one plan give the same result.
 - **Stages overlap.** Those that read nothing of each other run at once,
   each on its own device.
+- **Measured, not estimated.** `Plan::measure` times a plan under every
+  placement its stages are offered, and the placement it finds is a text
+  file: that file is what runs afterwards, on the machine it names.
 
 [PLAN.md](PLAN.md) has the design, the milestones, what was measured, and
 what Meganeura and npu still owe.
@@ -53,6 +56,8 @@ cargo run --release --example smollm2 -- --device npu --precision int8 \
 cargo run --release --example placements -- ~/models/SmolLM2-135M ~/models/whisper-tiny
 cargo run --release --example at_once -- ~/models/SmolLM2-135M ~/models/whisper-tiny
 cargo run --release --example link -- ~/models/whisper-tiny
+cargo run --release --example measure -- --save plan.txt ~/models/SmolLM2-135M ~/models/whisper-tiny
+cargo run --release --example measure -- --load plan.txt ~/models/SmolLM2-135M ~/models/whisper-tiny
 ```
 
 The model directories hold `model.safetensors` (and `tokenizer.json` for

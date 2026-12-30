@@ -209,9 +209,12 @@ fn plans_print_where_everything_runs() {
     let second = plan.stage("second", second(), &cpu);
     plan.connect(first.output(0), second.input("h"));
     let printed = plan.to_string();
+    let what = cpu.description();
     assert_eq!(
         printed,
-        "first on cpu in f32\nsecond on cpu in f32\nfirst.0 -> second.h\n"
+        format!(
+            "first on cpu ({what}) in f32\nsecond on cpu ({what}) in f32\nfirst.0 -> second.h\n"
+        )
     );
     let mut pipeline = plan.build().unwrap();
     assert_eq!(pipeline.to_string(), printed);

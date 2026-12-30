@@ -9,13 +9,21 @@ use std::{
 
 use meganeura::graph::{DType, Graph, Op};
 
-use crate::{Device, Error, Precision, Stage, StageOptions};
+use crate::{Device, Error, Stage, StageOptions};
 
 /// A stage of a [`Plan`], and of the [`Pipeline`] built from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StageId(usize);
 
 impl StageId {
+    pub(crate) fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+
     /// Output `index` of the stage's graph, to connect from.
     pub fn output(self, index: usize) -> Output {
         Output { stage: self, index }
@@ -44,16 +52,24 @@ pub struct Input {
     name: String,
 }
 
-struct Planned {
-    name: String,
-    graph: Graph,
-    device: Device,
-    options: StageOptions,
+pub(crate) struct Planned {
+    pub(crate) name: String,
+    pub(crate) graph: Graph,
+    /// Where the stage runs.
+    pub(crate) device: Device,
+    pub(crate) options: StageOptions,
+    /// Where else it may run, for [`Plan::measure`] to try.
+    pub(crate) others: Vec<(Device, StageOptions)>,
 }
 
 impl Planned {
-    fn precision(&self) -> Precision {
-        (self.options.precision).unwrap_or(self.device.precisions()[0])
+    /// The device and options of a candidate: 0 is where the stage runs,
+    /// the others follow.
+    pub(crate) fn candidate(&self, index: usize) -> (&Device, StageOptions) {
+        match index.checked_sub(1) {
+            None => (&self.device, self.options),
+            Some(other) => (&self.others[other].0, self.others[other].1),
+        }
     }
 }
 
@@ -62,7 +78,7 @@ impl Planned {
 /// fails: printed, a plan says all there is to know of where things run.
 #[derive(Default)]
 pub struct Plan {
-    stages: Vec<Planned>,
+    pub(crate) stages: Vec<Planned>,
     links: Vec<(Output, Input)>,
 }
 
@@ -90,6 +106,7 @@ impl Plan {
             graph,
             device: device.clone(),
             options,
+            others: Vec::new(),
         });
         StageId(self.stages.len() - 1)
     }
@@ -142,6 +159,13 @@ impl Plan {
     /// connection between what is not there, of different sizes, a second
     /// one to an input, or a circle of them.
     pub fn build(self) -> Result<Pipeline, Error> {
+        let order = self.order()?;
+        (self.pipeline(&vec![0; self.stages.len()], &order)).map_err(|(_, error)| error)
+    }
+
+    /// The order of a run, each stage after those it reads from, or what
+    /// is wrong with the plan.
+    pub(crate) fn order(&self) -> Result<Vec<usize>, Error> {
         let plan = |reason: String| Error::Plan { reason };
         let count = self.stages.len();
         for (index, stage) in self.stages.iter().enumerate() {
@@ -159,7 +183,6 @@ impl Plan {
             }
         }
 
-        // The order of a run: each stage after those it reads from.
         let mut order = Vec::with_capacity(count);
         let mut placed = vec![false; count];
         while order.len() < count {
@@ -180,28 +203,34 @@ impl Plan {
             placed[stage] = true;
             order.push(stage);
         }
+        Ok(order)
+    }
 
-        let mut stages = Vec::with_capacity(count);
-        for planned in &self.stages {
-            let stage = Stage::new(
-                &planned.name,
-                &planned.graph,
-                &planned.device,
-                planned.options,
-            )?;
+    /// The pipeline of every stage on the candidate that `choice` gives
+    /// it, or the first stage that its device does not take, with why.
+    pub(crate) fn pipeline(
+        &self,
+        choice: &[usize],
+        order: &[usize],
+    ) -> Result<Pipeline, (usize, Error)> {
+        let mut stages = Vec::with_capacity(self.stages.len());
+        for (index, (planned, &chosen)) in self.stages.iter().zip(choice).enumerate() {
+            let (device, options) = planned.candidate(chosen);
+            let stage = Stage::new(&planned.name, &planned.graph, device, options)
+                .map_err(|error| (index, error))?;
             stages.push(Mutex::new(stage));
         }
-        let links = (self.links.into_iter())
-            .map(|(from, to)| Link {
+        let links = (self.links.iter())
+            .map(|&(from, ref to)| Link {
                 from,
-                to,
+                to: to.clone(),
                 values: Mutex::new(Values::default()),
             })
             .collect();
         Ok(Pipeline {
             stages,
             links,
-            order,
+            order: order.to_vec(),
         })
     }
 }
@@ -211,16 +240,7 @@ impl Plan {
 /// is built: the [`Pipeline`] prints it.
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for stage in &self.stages {
-            let strict = if stage.options.strict { ", strict" } else { "" };
-            writeln!(
-                f,
-                "{} on {} in {}{strict}",
-                stage.name,
-                stage.device,
-                stage.precision()
-            )?;
-        }
+        write!(f, "{}", self.placement())?;
         for &(from, ref to) in &self.links {
             let name = |id: StageId| self.stages.get(id.0).map_or("?", |stage| &stage.name);
             writeln!(

@@ -6,7 +6,9 @@
 //! device, which the caller names: [`devices`] lists what the machine has.
 //! A [`Plan`] is stages with the connections between them, and the
 //! [`Pipeline`] built from it runs them, at once where they read nothing of
-//! each other.
+//! each other. [`Plan::measure`] times a plan on the devices its stages
+//! are offered, and the [`Placement`] it finds is text to save:
+//! [`Plan::place`] puts a plan where a saved one says.
 //!
 //! ```no_run
 //! use heteroneura::{Stage, StageOptions};
@@ -39,12 +41,14 @@ mod device;
 mod engine;
 mod error;
 mod lower;
+mod placement;
 mod plan;
 mod stage;
 
 pub use device::{Device, DeviceKind, Devices, Precision, devices};
 pub use error::Error;
 pub use meganeura::Graph;
+pub use placement::{Measured, Placed, Placement, Trial};
 pub use plan::{Input, Output, Pipeline, Plan, StageId};
 pub use stage::{HostOperation, Stage, StageOptions};
 

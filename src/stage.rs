@@ -7,6 +7,7 @@ use meganeura::graph::{DType, Graph, Op};
 use crate::{
     Device, DeviceKind, Error, Precision,
     engine::{Engine, GpuEngine, NpuEngine},
+    placement::Placed,
 };
 
 /// An operation of a stage of the NPU that the CPU runs, because the NPU
@@ -56,6 +57,7 @@ pub struct Stage {
     name: String,
     device: Device,
     precision: Precision,
+    strict: bool,
     engine: Box<dyn Engine>,
     parameters: HashMap<String, Slot>,
     /// The parameters that are caches, written in place by the graph.
@@ -133,6 +135,7 @@ impl Stage {
             name: name.to_string(),
             device: device.clone(),
             precision,
+            strict: options.strict,
             engine,
             parameters,
             caches,
@@ -310,7 +313,11 @@ impl Stage {
 /// and under it what an NPU leaves to the CPU.
 impl fmt::Display for Stage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} on {} in {}", self.name, self.device, self.precision)?;
+        let options = StageOptions {
+            precision: Some(self.precision),
+            strict: self.strict,
+        };
+        write!(f, "{}", Placed::new(&self.name, &self.device, options))?;
         if !self.host_operations.is_empty() {
             write!(f, ", {} operations on the CPU:", self.host_operations.len())?;
             for operation in &self.host_operations {
