@@ -108,6 +108,102 @@ pub fn whisper_weights(graph: &Graph, dir: &Path) -> Weights {
     })
 }
 
+/// The model of a checkpoint of Whisper, by the width in its
+/// `config.json`: tiny or base.
+pub fn whisper_config(dir: &Path) -> whisper::Config {
+    let path = dir.join("config.json");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let width = (text.split("\"d_model\":").nth(1))
+        .and_then(|rest| rest.split([',', '}']).next())
+        .and_then(|width| width.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("{}: no d_model", path.display()));
+    match width {
+        384 => whisper::Config::whisper_tiny(),
+        512 => whisper::Config::whisper_base(),
+        _ => panic!("{}: a Whisper of width {width}", path.display()),
+    }
+}
+
+/// The three graphs of a transcript by Whisper, each a stage of its own:
+/// the encoder of `frames` of a mel spectrogram, `"mel"`; the keys and
+/// values of every layer of the decoder over the `"audio"` it encoded,
+/// two outputs a layer; and the decoder of a token, `"token_ids"` at
+/// `"kv_pos"`, over those as `"cross.{layer}.k"` and `"cross.{layer}.v"`,
+/// with the logits of the next token as its output.
+pub fn whisper_stages(config: &whisper::Config, frames: u32) -> [Graph; 3] {
+    let positions = frames as usize / 2;
+
+    let mut encoder = Graph::new();
+    let encoded = whisper::build_encoder(&mut encoder, config, 1, frames);
+    encoder.set_outputs(vec![encoded]);
+
+    let mut cross = Graph::new();
+    let audio = cross.input("audio", &[positions, config.d_model]);
+    let states = whisper::build_cross_states(&mut cross, config, audio);
+    cross.set_outputs(states.iter().flat_map(|&(k, v)| [k, v]).collect());
+
+    let mut decoder = Graph::new();
+    let states = whisper::cross_inputs(&mut decoder, config, positions);
+    let (logits, _, _) = whisper::build_decode_graph(&mut decoder, config, &states);
+    decoder.set_outputs(vec![logits]);
+
+    [encoder, cross, decoder]
+}
+
+/// The weights of a graph of Whisper, of the encoder or of the decoder.
+pub fn whisper_weights_of(graph: &Graph, dir: &Path, config: &whisper::Config) -> Weights {
+    let transposed = whisper::transposed_weight_names(config);
+    weights(graph, dir, &transposed, |name| {
+        name.strip_suffix(".fused_bias")
+            .map(|conv| format!("{conv}.bias"))
+    })
+}
+
+/// The samples of a WAV file of 16-bit PCM at 16 kHz, as Whisper reads
+/// audio, its channels averaged.
+pub fn read_wav(path: &Path) -> Vec<f32> {
+    let name = path.display();
+    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{name}: {error}"));
+    assert!(
+        bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+        "{name} is not a WAV file"
+    );
+    let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut channels = 0;
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let len = u32_at(at + 4) as usize;
+        let body = at + 8;
+        match &bytes[at..at + 4] {
+            b"fmt " => {
+                assert_eq!(u16_at(body), 1, "{name} is not PCM");
+                assert_eq!(u16_at(body + 14), 16, "{name} is not of 16 bits");
+                let rate = u32_at(body + 4) as usize;
+                assert_eq!(rate, whisper::SAMPLE_RATE, "{name} is not at 16 kHz");
+                channels = u16_at(body + 2) as usize;
+            }
+            b"data" => {
+                assert!(channels > 0, "{name} has no format before its data");
+                let data = &bytes[body..bytes.len().min(body + len)];
+                return (data.chunks_exact(2 * channels))
+                    .map(|frame| {
+                        let sample =
+                            |c| f32::from(i16::from_le_bytes([frame[2 * c], frame[2 * c + 1]]));
+                        let sum: f32 = (0..channels).map(sample).sum();
+                        sum / (channels as f32 * 32768.0)
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+        // Chunks are padded to an even length.
+        at = body + len + (len & 1);
+    }
+    panic!("{name} has no data");
+}
+
 /// A mel spectrogram that is no audio: values between -0.5 and 0.5.
 pub fn mel(len: usize) -> Vec<f32> {
     (0..len)

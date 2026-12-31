@@ -142,7 +142,7 @@ fn whisper_encoder_matches_reference() {
         ffn_dim: 256,
         n_mels: 16,
         max_source_positions: 64,
-        layer_norm_eps: 1e-5,
+        ..whisper::Config::whisper_tiny()
     };
     let mut g = Graph::new();
     let encoded = whisper::build_encoder(&mut g, &config, 1, 128);
@@ -154,6 +154,122 @@ fn whisper_encoder_matches_reference() {
             error < tolerance(&device, precision),
             "{device} in {precision}: off by {error}"
         );
+    }
+}
+
+/// Whisper's decoder, small, matches the reference a token at a time: the
+/// caches of its attention to the tokens before, its attention to keys
+/// and values that another stage made of the audio, and the logits over
+/// its embedding. So do the keys and values.
+#[test]
+fn whisper_decode_matches_reference() {
+    const POSITIONS: usize = 64;
+    let _machine = machine();
+    let config = whisper::Config {
+        d_model: 192,
+        n_heads: 3,
+        ffn_dim: 256,
+        n_decoder_layers: 2,
+        vocab_size: 128,
+        max_target_positions: 16,
+        ..whisper::Config::whisper_tiny()
+    };
+
+    let mut cross = Graph::new();
+    let audio = cross.input("audio", &[POSITIONS, config.d_model]);
+    let states = whisper::build_cross_states(&mut cross, &config, audio);
+    cross.set_outputs(states.iter().flat_map(|&(k, v)| [k, v]).collect());
+    for (device, precision) in placements() {
+        let errors = compare(&cross, &device, precision);
+        let worst = errors.iter().fold(0f64, |max, &e| max.max(e));
+        println!("keys and values on {device} in {precision}: {worst:.1e}");
+        assert!(
+            worst < tolerance(&device, precision),
+            "{device} in {precision}: off by {worst}"
+        );
+    }
+
+    let mut g = Graph::new();
+    let states = whisper::cross_inputs(&mut g, &config, POSITIONS);
+    let (logits, k_caches, v_caches) = whisper::build_decode_graph(&mut g, &config, &states);
+    g.set_outputs(vec![logits]);
+    let caches: Vec<String> = (k_caches.iter().chain(&v_caches))
+        .map(|&cache| match g.node(cache).op {
+            Op::Parameter { ref name } => name.clone(),
+            _ => unreachable!(),
+        })
+        .collect();
+    let writes: Vec<(usize, String)> = (g.nodes().iter())
+        .filter(|node| matches!(node.op, Op::CacheWrite))
+        .map(|node| match g.node(node.inputs[1]).op {
+            Op::Parameter { ref name } => (node.id as usize, name.clone()),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(writes.len(), caches.len());
+    // Keys and values of the audio: any values do.
+    let inputs: Vec<(String, Vec<f32>)> = (g.nodes().iter())
+        .filter_map(|node| match node.op {
+            Op::Input { ref name } if name.starts_with("cross.") => Some(name.clone()),
+            _ => None,
+        })
+        .enumerate()
+        .map(|(index, name)| {
+            let data = (0..POSITIONS * config.d_model)
+                .map(|i| ((i + 31 * index) * 7919 % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            (name, data)
+        })
+        .collect();
+    assert_eq!(inputs.len(), 2 * config.n_decoder_layers);
+
+    let tokens = [3u32, 77, 12, 100, 5];
+    let mut feeds = Feeds::new();
+    for (name, data) in weights(&g) {
+        match caches.contains(&name) {
+            true => feeds.set(&name, &vec![0.0; data.len()]),
+            false => feeds.set(&name, &data),
+        };
+    }
+    for (name, data) in &inputs {
+        feeds.set(name, data);
+    }
+    let mut want = Vec::new();
+    for (pos, &token) in tokens.iter().enumerate() {
+        feeds.set_u32("token_ids", &[token]);
+        feeds.set_u32("kv_pos", &[pos as u32]);
+        let values = evaluate(&g, &feeds).unwrap();
+        want.push(values[logits as usize].data.clone());
+        for &(write, ref name) in &writes {
+            let cache: Vec<f32> = values[write].data.iter().map(|&v| v as f32).collect();
+            feeds.set(name, &cache);
+        }
+    }
+
+    for (device, precision) in placements() {
+        let mut stage = stage(&g, &device, precision);
+        assert_eq!(stage.caches().len(), caches.len());
+        for (name, data) in weights(&g) {
+            if !stage.caches().contains(&name) {
+                stage.set_parameter(&name, &data).unwrap();
+            }
+        }
+        for (name, data) in &inputs {
+            stage.set_input(name, data).unwrap();
+        }
+        let mut worst = 0f64;
+        for (pos, &token) in tokens.iter().enumerate() {
+            stage.set_input_u32("token_ids", &[token]).unwrap();
+            stage.set_input_u32("kv_pos", &[pos as u32]).unwrap();
+            stage.run().unwrap();
+            let error = error(&stage.output(0).unwrap(), &want[pos]);
+            assert!(
+                error < tolerance(&device, precision),
+                "{stage}: logits at {pos} off by {error}"
+            );
+            worst = worst.max(error);
+        }
+        println!("tokens on {device} in {precision}: {worst:.1e}");
     }
 }
 

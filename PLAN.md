@@ -1,7 +1,8 @@
 # Plan
 
 Written 2026-12-29. Milestone 1 is done and measured, milestone 2 but for
-its two pairs of models, and milestones 4 and 5, all on 2026-12-30. Every number says where it
+its two pairs of models, and milestones 4 and 5, all on 2026-12-30; the
+first of the pairs, Whisper, on 2026-12-31. Every number says where it
 comes from and whether it was measured.
 
 ## What this is
@@ -53,6 +54,11 @@ Two limits to keep in mind:
 - **Crossing costs.** Each NPU segment costs about 0.16 ms on XDNA
   (measured, npu `PLAN.md` section 1), and a GPU submission has its own.
   Stages have to be large against that.
+- **A chain is not at once.** An encoder and its decoder follow each
+  other: on two devices they overlap only over a stream, the encoder on
+  the next piece while the decoder is on this one. Measured with Whisper
+  in milestone 2: for one transcript the fastest device for every stage
+  wins, and over a stream the pair is 3% to 5% ahead of it.
 
 ### Why the CPU is a device
 
@@ -118,7 +124,9 @@ before and after npu #65):
   that read nothing of each other overlap. A device runs one stage at a
   time, in the order they ask, and a run can be of some stages only
   (`run_only`): a decoder runs for each token over what an encoder wrote
-  once.
+  once. Threads may run parts of a pipeline at once, each at its own
+  rate; a stage that another thread feeds goes on over what it read
+  before with `run_again`, and takes what is new in its next `run_only`.
 - **Memory between stages** is shared where both devices reach it, and
   copied through the host where they do not. Shared today: npu's
   `Session::export` gives its pool as a DMA-BUF, which RADV imported on a
@@ -158,15 +166,21 @@ print!("{plan}");                             // every stage, its device and
 let mut pipeline = plan.build()?;             // an error names the stage
 pipeline.stage_mut(encoder).set_input("mel", &mel)?;
 pipeline.run()?;                              // both, the decoder second
-pipeline.run_only(&[decoder])?;               // the next token
+pipeline.run_again(&[decoder])?;              // the next token, over the
+                                              // audio it has
 let logits = pipeline.stage_mut(decoder).output(0)?;
+
+// Over a stream, in another thread: the next piece of audio, which the
+// decoder takes when it is run with `run_only`.
+pipeline.lock(encoder).set_input("mel", &next)?;
+pipeline.run_only(&[encoder])?;
 ```
 
 And the placement of a plan, measured once and saved, from milestone 5:
 
 ```rust
 plan.candidate(decoder, &devices.cpu(), options);   // where else it may run
-let measured = plan.measure(20, prepare, Pipeline::run)?;
+let measured = plan.measure(20, prepare, |pipeline| pipeline.run())?;
 std::fs::write("plan.txt", measured.to_string())?;  // the fastest placement,
                                                     // and every time measured
 
@@ -211,7 +225,8 @@ Mechanisms only, each a small PR to its library.
 | Meganeura | A wait that returns the failure of the device | Missing: `wait` logs it, `wait_checked` is private |
 | Meganeura | An error from building a session, not a panic | Missing: heteroneura catches the panic to name the stage |
 | Meganeura | Its GPUs listed without a second pin of Blade | Missing: heteroneura pins the revision of Blade that Meganeura does, to call `Context::enumerate` |
-| Meganeura | Whisper's decoder as a graph, beside its encoder | Missing: milestone 2's first pair waits for it |
+| Meganeura | Whisper's decoder as a graph, beside its encoder | Written, with the mel front end, on the branch `whisper-decoder` of the checkout beside this one, over that of #484: not yet a PR |
+| npu | Kernels for what a decoder does to one row | Missing: of Whisper's decoder the NPU leaves to the CPU every sum with a bias, every GELU, both attentions and the logits, and a token takes 3 times what the CPU alone needs |
 | Meganeura | What joins SmolVLA's vision to its action expert, as graphs | Missing: the expert reads keys and values that no graph writes, and the pixel shuffle after the vision encoder is the host's |
 | Meganeura | External buffers bound to a slot | There: `bind_external_buffer`, a whole import a slot |
 | Meganeura | External buffers bound at offsets of one import | Missing (npu `PLAN.md` section 6, item 1) |
@@ -256,10 +271,14 @@ Each ends with a measurement against every device alone, on the Ryzen 7
    error. Measured below.
 2. **Stages at once.** `Plan`, the executor and the copies through the
    host are done and measured below, 2026-12-30, with the test of the
-   memory bus. Its two pairs of models are not: Whisper's encoder on the
-   NPU with its decoder on the GPU or the CPU, and SmolVLA's vision on the
-   GPU with its action expert on the NPU, wait for graphs that Meganeura
-   does not have (see what the libraries owe).
+   memory bus. The first of its two pairs of models is done 2026-12-31,
+   and measured below: Whisper transcribes speech with its encoder, the
+   keys and values of its audio, and its decoder as three stages on any
+   devices, the same text on each, over a decoder written for it in
+   Meganeura. The plan had the encoder on the NPU: there it is the
+   slowest placement but the CPU's. The second pair, SmolVLA's vision on
+   the GPU with its action expert on the NPU, waits for graphs that
+   Meganeura does not have (see what the libraries owe).
 3. **Shared memory.** The NPU's pool imported by the GPU, with the copy
    where an import fails. Needs Meganeura's buffers at offsets. Done when
    milestone 2's plans run with no copy on this machine, and the same plans
@@ -416,6 +435,77 @@ What the numbers say:
   can save 4% of this plan. It is worth more where a link is crossed for
   every token than where it is crossed once for every 30 seconds of audio.
 
+### Milestone 2's first pair, measured
+
+Same machine, 2026-12-31, `cargo run --release --example whisper`:
+Whisper-tiny transcribes 11 seconds of speech (`jfk.wav` of whisper.cpp,
+in 30 seconds of mel spectrogram, 0.18 s to compute on one thread) in
+27 runs of its decoder, the first with the audio. Three stages: the
+encoder; `cross`, the keys and values that the decoder's four layers
+attend to, 18.4 MB made once of the 2.3 MB that the encoder wrote; and
+the decoder, a token a run. The text is the same on every device and in
+every precision tried, `int8` included, and Whisper-base adds its two
+commas to it.
+
+A transcript under every placement, `--measure`, medians of 5, 36
+placements in 128 s. Each stage alone, in ms:
+
+| Stage | gpu0 `f16` | npu `bf16` | cpu `f32` | cpu `int8` | npu `int8` |
+|---|---|---|---|---|---|
+| Encoder | 61.1 | 388 | 502 | | |
+| Keys and values | 10.9 | 18.6 | 25.8 | | |
+| Decoder, a token | 2.59 | | 6.55 | 3.36 | 10.4 |
+
+| Encoder | Keys and values | Decoder | A transcript, ms |
+|---|---|---|---|
+| gpu0 | gpu0 | gpu0 `f16` | 154 |
+| gpu0 | npu | gpu0 `f16` | 166 |
+| gpu0 | cpu | gpu0 `f16` | 173 |
+| gpu0 | gpu0 | cpu `int8` | 209 |
+| gpu0 | gpu0 | cpu `f32` | 291 |
+| gpu0 | gpu0 | npu `int8` | 400 |
+| npu | gpu0 | cpu `int8` | 498 |
+| npu | gpu0 | gpu0 `f16` | 534 |
+| cpu | gpu0 | cpu `int8` | 613 |
+
+A stream, `--stream 8`: pieces of audio one after another, the encoder
+and the keys and values of the next piece in a thread of their own while
+the decoder is on the tokens of this one. Medians of 5, twice, in ms a
+piece:
+
+| Model | All on gpu0 `f16`, a transcript | The same, as a stream | Decoder on cpu `int8`, a transcript | The same, as a stream |
+|---|---|---|---|---|
+| Whisper-tiny | 154 | 160 | 209 | 150 |
+| Whisper-base | 338 | 330 | 406 | 315 |
+
+What the numbers say:
+
+- **The pair that the plan named is the wrong one here.** The encoder is
+  six times slower on the NPU than on the 780M, and no decoder makes up
+  for it. Rule 3 is what found that: the placement is the one measured.
+- **For one transcript, one device.** Nothing overlaps in a chain, so
+  every stage goes to the device that runs it soonest, and that is the
+  GPU for all three. With the decoder on the CPU the audio takes 40 ms
+  more, and the copies are 7 ms of either: it is the encoder's own run
+  that is slower after the cores were busy with tokens, 99 ms against
+  81 (one trace), and 61 when it runs alone, one run after another.
+- **Over a stream the pair is ahead, by little.** The decoder on the CPU
+  beside the audio on the GPU gives 1.03 times the pieces of the GPU
+  alone with Whisper-tiny, and 1.05 times with Whisper-base, against the
+  better of the GPU's two ways. Each slows the other, as the memory bus
+  test said: the encoder from 61 ms to about 90, a token from 3.4 ms to
+  about 4.6 (one trace).
+- **The NPU does not take this decoder.** Of a token it leaves to the CPU
+  28 sums with a bias of one row, 4 GELUs, both attentions of every
+  layer (one query over 1500 rows is no multiple of 4), the writes to
+  the caches, and the logits, whose 51865 rows are no multiple of 16. A
+  token takes 10.4 ms there, against 3.4 on the CPU alone.
+- **Runs at different rates need a word for it.** A decoder that another
+  thread feeds must not take the next audio in the middle of a text:
+  `run_again` goes on over what a stage read, and `run_only` takes what
+  is new. The thread of the audio waits to hear that a piece was taken
+  before it writes the one after the next.
+
 ### Milestone 5, measured
 
 Same machine and day, `cargo run --release --example measure`: three
@@ -522,5 +612,9 @@ for yet.
   and ends them with the run. What that costs is not measured apart from
   the copies in the table above; threads that live as long as the pipeline
   would save it where a plan runs for every token.
+- **The cores a stage of the CPU takes.** npu's CPU session uses every
+  core, and so slows the GPU that it runs beside by a half (the stream
+  above). Fewer threads for a stage that overlaps another device may
+  give more in all: not measured, and npu has no such option yet.
 - **Training** is out of scope: Meganeura trains on one GPU, and nothing
   here changes that.

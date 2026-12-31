@@ -16,7 +16,8 @@ unused_extern_crates = "warn"
 [dependencies]
 # Both libraries are checked out beside this one while the mechanisms of
 # PLAN.md ("What the libraries owe") are on their way into them: Meganeura
-# with `Graph::decompose_where` public, npu with its PRs #57, #65 and #66.
+# with `Graph::decompose_where` public and Whisper's decoder, npu with its
+# PRs #57, #65 and #66.
 meganeura = { path = "../meganeura" }
 npu = { path = "../npu" }
 # The GPUs of the machine, as Meganeura's own revision of Blade lists them.
