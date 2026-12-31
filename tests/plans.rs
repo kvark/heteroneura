@@ -152,6 +152,57 @@ fn a_stage_runs_again_over_what_it_was_fed() {
     check(&mut pipeline, 7, 400);
 }
 
+/// Two threads run a stage each, at once: the second stage goes on with
+/// one input, a bias after another, while the first stage reads the next.
+/// Each result is of its own input.
+#[test]
+fn threads_run_parts_at_once() {
+    use std::sync::mpsc::sync_channel;
+
+    let _machine = machine();
+    let devices = heteroneura::devices();
+    let a = devices.gpu(0).unwrap_or(devices.cpu());
+    let b = devices.npu().unwrap_or(devices.cpu());
+    let (pipeline, first, second) = halves(&a, &b);
+    let limit = tolerance(&a, a.precisions()[0]).max(tolerance(&b, b.precisions()[0]));
+    const INPUTS: usize = 6;
+    // Biases enough for the second stage to go on while the first runs.
+    const BIASES: usize = 3;
+
+    // What the first stage wrote is replaced by its next run, so it waits
+    // until the second has taken it, which then runs again over it.
+    let (written, next) = sync_channel::<usize>(0);
+    let (took, taken) = sync_channel::<()>(0);
+    std::thread::scope(|scope| {
+        let pipeline = &pipeline;
+        scope.spawn(move || {
+            for x in 0..INPUTS {
+                pipeline.lock(first).set_input("x", &input(x)).unwrap();
+                pipeline.run_only(&[first]).unwrap();
+                written.send(x).unwrap();
+                taken.recv().unwrap();
+            }
+        });
+        for x in next {
+            for bias in 0..BIASES {
+                let bias = 100 * (bias + 1);
+                (pipeline.lock(second))
+                    .set_input("bias", &input(bias))
+                    .unwrap();
+                if bias == 100 {
+                    pipeline.run_only(&[second]).unwrap();
+                    took.send(()).unwrap();
+                } else {
+                    pipeline.run_again(&[second]).unwrap();
+                }
+                let got = pipeline.lock(second).output(0).unwrap();
+                let error = error(&got, &reference(&input(x), &input(bias)));
+                assert!(error < limit, "x {x}, bias {bias}: off by {error}");
+            }
+        }
+    });
+}
+
 /// Stages that read nothing of each other all run, each with its own
 /// result, however many share a device.
 #[test]

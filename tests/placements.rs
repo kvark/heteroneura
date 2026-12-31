@@ -236,7 +236,11 @@ fn measuring_tries_every_placement() {
     counts[1] += 1;
 
     let measured = plan
-        .measure(3, |pipeline| prepare(pipeline, a, b), Pipeline::run)
+        .measure(
+            3,
+            |pipeline| prepare(pipeline, a, b),
+            |pipeline| pipeline.run(),
+        )
         .unwrap_or_else(|error| panic!("{error}"));
     println!("{measured}");
     let trials = measured.trials();
@@ -294,7 +298,7 @@ fn measuring_what_cannot_run_is_an_error() {
     };
     let mut plan = Plan::new();
     plan.stage_with("first", first(), &cpu, f16);
-    match plan.measure(1, |_| Ok(()), Pipeline::run) {
+    match plan.measure(1, |_| Ok(()), |pipeline| pipeline.run()) {
         Err(Error::Plan { reason }) => {
             assert!(reason.contains("no placement of 1 ran"), "{reason}")
         }
@@ -304,7 +308,7 @@ fn measuring_what_cannot_run_is_an_error() {
     let mut plan = Plan::new();
     let a = plan.stage("first", first(), &cpu);
     plan.connect(a.output(0), a.input("x"));
-    match plan.measure(1, |_| Ok(()), Pipeline::run) {
+    match plan.measure(1, |_| Ok(()), |pipeline| pipeline.run()) {
         Err(Error::Plan { reason }) => assert!(reason.contains("circle"), "{reason}"),
         other => panic!("{:?}", other.map(|measured| measured.to_string())),
     }

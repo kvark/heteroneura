@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Condvar, Mutex},
+    sync::{Condvar, Mutex, MutexGuard},
 };
 
 use meganeura::graph::{DType, Graph, Op};
@@ -300,6 +300,13 @@ impl Pipeline {
         (self.stages[id.0].get_mut()).unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// A stage, as [`Self::stage_mut`] gives it, while other threads run
+    /// stages of the pipeline. A run of this stage waits for the lock to
+    /// be dropped: do not hold it over a run that includes the stage.
+    pub fn lock(&self, id: StageId) -> MutexGuard<'_, Stage> {
+        (self.stages[id.0].lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// The stage of a name.
     pub fn find(&mut self, name: &str) -> Option<StageId> {
         (0..self.stages.len())
@@ -310,7 +317,7 @@ impl Pipeline {
     /// Runs every stage once: each starts when the stages it reads from
     /// are done, so stages that read nothing of each other overlap, each
     /// on its own device. A device runs one stage at a time.
-    pub fn run(&mut self) -> Result<(), Error> {
+    pub fn run(&self) -> Result<(), Error> {
         let all: Vec<StageId> = (0..self.stages.len()).map(StageId).collect();
         self.run_only(&all)
     }
@@ -319,7 +326,29 @@ impl Pipeline {
     /// what the stages it is connected to wrote last, whether they are in
     /// this run or were in one before: a decoder runs for each token over
     /// what an encoder wrote once.
-    pub fn run_only(&mut self, ids: &[StageId]) -> Result<(), Error> {
+    ///
+    /// Threads may run parts of a pipeline at once, each at its own rate:
+    /// a decoder for every token of one piece of audio, in one thread,
+    /// while the encoder reads the next piece in another. Stages wait for
+    /// their devices in turn, and a stage in two runs at once is in one
+    /// after the other. Such a decoder takes its audio in its first run,
+    /// and goes on with [`Self::run_again`]. What a stage wrote is
+    /// replaced by its next run, read or not: the thread of the encoder
+    /// waits to hear that the decoder took a piece before it encodes the
+    /// one after the next.
+    pub fn run_only(&self, ids: &[StageId]) -> Result<(), Error> {
+        self.run_stages(ids, false)
+    }
+
+    /// Runs the stages of `ids` once more over what they read before, as
+    /// [`Self::run_only`] does but for this: what stages outside this run
+    /// wrote since is left for a later `run_only`. A stage that another
+    /// thread feeds goes on with what it has.
+    pub fn run_again(&self, ids: &[StageId]) -> Result<(), Error> {
+        self.run_stages(ids, true)
+    }
+
+    fn run_stages(&self, ids: &[StageId], again: bool) -> Result<(), Error> {
         let mut running = vec![false; self.stages.len()];
         for id in ids {
             running[id.0] = true;
@@ -330,6 +359,7 @@ impl Pipeline {
         let run = Run {
             pipeline: self,
             running,
+            again,
             done: Mutex::new(vec![Done::Not; self.stages.len()]),
             changed: Condvar::new(),
         };
@@ -362,6 +392,8 @@ impl Pipeline {
 struct Run<'a> {
     pipeline: &'a Pipeline,
     running: Vec<bool>,
+    /// Whether the stages leave what stages outside the run wrote.
+    again: bool,
     done: Mutex<Vec<Done>>,
     changed: Condvar,
 }
@@ -397,8 +429,11 @@ impl Run<'_> {
     /// writes what it is connected to.
     fn execute(&self, index: usize) -> Result<(), Error> {
         let pipeline = self.pipeline;
-        let mut stage = pipeline.stages[index].lock().unwrap();
+        let mut stage = pipeline.lock(StageId(index));
         for link in pipeline.links.iter().filter(|l| l.to.stage.0 == index) {
+            if self.again && !self.running[link.from.stage.0] {
+                continue;
+            }
             let mut values = link.values.lock().unwrap();
             if std::mem::take(&mut values.fresh) {
                 stage.set_input(&link.to.name, &values.data)?;
