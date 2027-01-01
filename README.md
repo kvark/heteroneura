@@ -48,9 +48,9 @@ what Meganeura and npu still owe.
 
 ## Building
 
-Meganeura and npu are checked out beside this repository, as `../meganeura`
-and `../npu`, on the branches `PLAN.md` names, until what heteroneura needs
-of them is merged.
+Meganeura and npu are fetched by revision, as `Cargo.toml` pins them:
+Meganeura's main branch, and the head of npu's PR #66 until what
+heteroneura needs of npu is merged.
 
 ```sh
 cargo test                                    # every device of this machine
@@ -62,6 +62,8 @@ cargo run --release --example at_once -- ~/models/SmolLM2-135M ~/models/whisper-
 cargo run --release --example link -- ~/models/whisper-tiny
 cargo run --release --example measure -- --save plan.txt ~/models/SmolLM2-135M ~/models/whisper-tiny
 cargo run --release --example measure -- --load plan.txt ~/models/SmolLM2-135M ~/models/whisper-tiny
+cargo run --release --example measure -- --prefix 512 --error 0.01 ~/models/SmolLM2-135M ~/models/whisper-tiny
+cargo run --release --example handoff -- ~/models/SmolLM2-135M gpu0:f16 npu:int8 cpu:int8
 cargo run --release --example replicas -- ~/models/whisper-tiny gpu0:f16 npu:bf16
 cargo run --release --example replicas -- resnet50 gpu0:f16 gpu1:f32
 cargo run --release --example whisper -- ~/models/whisper-tiny speech.wav decoder@cpu:int8

@@ -1,12 +1,16 @@
 //! What a connection costs while values are copied through the host: the
 //! encoder of Whisper-tiny on one device feeds a stage on another, which
 //! projects the encoded audio as the keys of a decoder's attention would
-//! be. The plan of both, against each stage alone.
+//! be. The plan of both, against the two stages one after the other with
+//! nothing between them, and the two copies of a connection timed by
+//! themselves: the output read from its device, and written to the other.
 //!
 //! Usage: link [--runs N] [--from DEVICE] <whisper-tiny dir>
 //!
 //! The encoder runs on `gpu0` unless `--from` names another device. The
-//! second stage runs on every device in turn.
+//! second stage runs on every device in turn. What the plan takes over
+//! the stages in a row and the two copies is what is left: the threads of
+//! a run, and what a device does with an input that is new.
 
 mod support;
 
@@ -70,8 +74,15 @@ fn main() -> Result<(), Error> {
         (POSITIONS * WIDTH * 4) as f64 / 1e6
     );
     println!(
-        "{:<6} {:>10} {:>12} {:>10} {:>10}",
-        "to", "encoder ms", "projection ms", "plan ms", "copies ms"
+        "{:<6} {:>10} {:>13} {:>9} {:>8} {:>8} {:>8} {:>8}",
+        "to",
+        "encoder ms",
+        "projection ms",
+        "in a row",
+        "read ms",
+        "write ms",
+        "plan ms",
+        "left ms"
     );
     for to in devices.iter() {
         let mut plan = Plan::new();
@@ -98,10 +109,29 @@ fn main() -> Result<(), Error> {
             .set_input("audio", &vec![0.5; POSITIONS * WIDTH])?;
         let encoder_alone = time(&mut alone, &[encoder], runs)?;
         let keys_alone = time(&mut alone, &[keys], runs)?;
+        // One after the other, as the plan runs them, and the copies of
+        // the connection by themselves.
+        let (mut row, mut read, mut write) = (Vec::new(), Vec::new(), Vec::new());
+        let mut audio = vec![0.0; POSITIONS * WIDTH];
+        for _ in 0..runs {
+            let start = Instant::now();
+            alone.run_only(&[encoder])?;
+            alone.run_only(&[keys])?;
+            row.push(start.elapsed().as_secs_f64() * 1e3);
+            let start = Instant::now();
+            alone.stage_mut(encoder).read_output(0, &mut audio)?;
+            read.push(start.elapsed().as_secs_f64() * 1e3);
+            let start = Instant::now();
+            alone.stage_mut(keys).set_input("audio", &audio)?;
+            write.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        let row = support::median(&mut row);
+        let (read, write) = (support::median(&mut read), support::median(&mut write));
         println!(
-            "{:<6} {encoder_alone:>10.2} {keys_alone:>12.2} {both:>10.2} {:>10.2}",
+            "{:<6} {encoder_alone:>10.2} {keys_alone:>13.2} {row:>9.2} {read:>8.2} {write:>8.2} \
+             {both:>8.2} {:>8.2}",
             to.name(),
-            both - encoder_alone - keys_alone
+            both - row - read - write
         );
     }
     Ok(())

@@ -2,8 +2,10 @@
 
 Written 2026-12-29. Milestone 1 is done and measured, milestone 2 but for
 its two pairs of models, and milestones 4 and 5, all on 2026-12-30; the
-first of the pairs, Whisper, on 2026-12-31. Every number says where it
-comes from and whether it was measured.
+first of the pairs, Whisper, on 2026-12-31. The review of the first pull
+request was taken the same day: what it found is fixed, milestone 5 is
+measured again its way, and a first step of milestone 6 is measured. Every
+number says where it comes from and whether it was measured.
 
 ## What this is
 
@@ -127,6 +129,13 @@ before and after npu #65):
   once. Threads may run parts of a pipeline at once, each at its own
   rate; a stage that another thread feeds goes on over what it read
   before with `run_again`, and takes what is new in its next `run_only`.
+  An output is read from its device once a run, however many inputs it
+  feeds, and kept with a count of its writes: an input knows which write
+  it holds, so a stage run before anything was written for it is an
+  error (`Error::Unfed`) and not a run over zeros. A stage that fails or
+  panics is an error of the run: the stages that wait for it are told,
+  and what it wrote before is not read in its place. Only floats pass
+  between stages.
 - **Memory between stages** is shared where both devices reach it, and
   copied through the host where they do not. Shared today: npu's
   `Session::export` gives its pool as a DMA-BUF, which RADV imported on a
@@ -184,6 +193,10 @@ let measured = plan.measure(20, prepare, |pipeline| pipeline.run())?;
 std::fs::write("plan.txt", measured.to_string())?;  // the fastest placement,
                                                     // and every time measured
 
+// Or of the placements whose results are good enough only: `qualify`
+// reads what the stages gave, outside of what is timed.
+let measured = plan.measure_qualified(20, prepare, work, qualify)?;
+
 let placement: Placement = std::fs::read_to_string("plan.txt")?.parse()?;
 plan.place(&placement, &devices)?;                  // an error on a machine
 let mut pipeline = plan.build()?;                   // with other devices
@@ -217,15 +230,17 @@ Mechanisms only, each a small PR to its library.
 | npu | Which operations the NPU would take, before a session exists | Missing: `cpu_operations()` needs a built session |
 | npu | Submit and wait as separate calls | Missing: `run` blocks |
 | npu | Import memory for states and inputs, next to `export` | Missing |
-| npu | Its PRs #57, #65 and #66 merged | Open; heteroneura builds on the branch of #66 |
+| npu | Its PRs #57, #65 and #66 merged | Open; heteroneura builds on the head of #66, by revision |
 | npu | A session that runs again after the NPU was suspended | Missing, a bug: npu's issue #68, see below |
 | Meganeura | `Graph::decompose_where` public, for the lowering | Merged as its PR #484 |
 | Meganeura | A session on a chosen GPU, by context | There: `SessionConfig::gpu` |
 | Meganeura | Submit and wait as separate calls | There: `step` and `wait` |
-| Meganeura | A wait that returns the failure of the device | Missing: `wait` logs it, `wait_checked` is private |
+| Meganeura | A wait that returns the failure of the device | Missing: `wait` logs it, `wait_checked` is private. One line makes it public, on the branch `checked-wait` of the checkout beside this one, not yet a PR. Until then a GPU that fails a wait is a run that passes, and is timed |
+| Blade | A GPU opened by what it is, not by an id that two boards of a model share | Missing: Vulkan's device id repeats, and Metal opens its default GPU whatever the id. Until then heteroneura lists only the first GPU of an id, and checks that the context that opens has the name that was listed |
 | Meganeura | An error from building a session, not a panic | Missing: heteroneura catches the panic to name the stage |
+| npu | An error from a run over an input it cannot take, not a panic | Missing: an id past the rows of a table panics in its lookup. heteroneura catches the panic, and the run fails |
 | Meganeura | Its GPUs listed without a second pin of Blade | Missing: heteroneura pins the revision of Blade that Meganeura does, to call `Context::enumerate` |
-| Meganeura | Whisper's decoder as a graph, beside its encoder | Its PR #485, open, with the mel front end; heteroneura builds on its branch `whisper-decoder` |
+| Meganeura | Whisper's decoder as a graph, beside its encoder | Merged as its PR #485, with the mel front end |
 | npu | Kernels for what a decoder does to one row | Missing: of Whisper's decoder the NPU leaves to the CPU every sum with a bias, every GELU, both attentions and the logits, and a token takes 3 times what the CPU alone needs |
 | Meganeura | What joins SmolVLA's vision to its action expert, as graphs | Missing: the expert reads keys and values that no graph writes, and the pixel shuffle after the vision encoder is the host's |
 | Meganeura | External buffers bound to a slot | There: `bind_external_buffer`, a whole import a slot |
@@ -289,22 +304,33 @@ Each ends with a measurement against every device alone, on the Ryzen 7
    every run, or to the first that is free, where the caller asks for
    that. Measured below on ResNet-50 and on Whisper's encoder. Two GPUs
    are a GPU and llvmpipe here: a machine with two real ones has yet to
-   run it.
-5. **Measured placement.** Done 2026-12-30, before milestones 3 and 4:
-   see below. `Plan::measure` times the work of the plan
-   under every placement that the candidates of its stages allow, and
-   each stage alone on each candidate, and what it returns prints as the
-   placement it found with the times. A saved placement is what runs
-   afterwards (`Plan::place`): measuring is a step the user asks for.
+   run it. Since the review, the shares are measured over all that
+   an input takes, written, run and read, and a graph that keeps a cache
+   is refused: its inputs are not items apart.
+5. **Measured placement.** Done 2026-12-30, before milestones 3 and 4,
+   and measured again 2026-12-31 after the review: see below.
+   `Plan::measure` times the work of the plan under every placement that
+   the candidates of its stages allow, and each stage alone on each
+   candidate, and what it returns prints as the placement it found with
+   the times. Every placement is given the same work, the fastest few
+   are timed again in turns, each time comes with the least and the
+   most of its runs, and `measure_qualified` leaves out the placements
+   whose results the caller does not take. A saved placement is what
+   runs afterwards (`Plan::place`): measuring is a step the user asks
+   for.
 6. **State across devices.** A prompt on the NPU and decoding on the CPU,
-   over one cache. Needs npu's import of memory, and one layout of the
-   cache on both sides. Then layers split across GPUs, for models larger
-   than one.
+   over one cache. The first step is done 2026-12-31, and measured below:
+   the keys and values of a prompt read at once on one device are copied
+   through the host into the caches of a decoder on another, which then
+   owns them, with the calls a `Stage` already had. Sharing the cache in
+   place needs npu's import of memory, and one layout of the cache on
+   both sides: what is measured says it would save 4 ms of a request.
+   Then layers split across GPUs, for models larger than one.
 
 inferena gets heteroneura as an engine, so that every plan is a row
-beside each device alone, once Meganeura's PR #485 and npu's #65 and #66
-are merged: inferena pins both libraries by revision, and heteroneura
-needs revisions that have them.
+beside each device alone, once npu's #65 and #66 are merged: inferena
+pins both libraries by revision, as heteroneura now does, and the two
+have to agree on one revision of each.
 
 ### Milestone 1, measured
 
@@ -402,11 +428,16 @@ A connection through the host, `--example link`: the encoder's output,
 1500 positions of 384 values in 2.3 MB, read by a stage that projects it.
 The plan of both against the two stages alone, medians of 20:
 
-| From gpu0 to | Encoder ms | Projection ms | Plan ms | Copies ms |
-|---|---|---|---|---|
-| gpu0 | 62.6 | 1.00 | 65.3 | 1.8 |
-| npu | 62.8 | 1.04 | 66.2 | 2.4 |
-| cpu | 62.7 | 1.18 | 67.4 | 3.5 |
+| From gpu0 to | Encoder | Projection | Both in a row, no link | Read | Write | Plan | Left |
+|---|---|---|---|---|---|---|---|
+| gpu0 | 62.7 | 1.21 | 63.8 | 0.66 | 0.07 | 65.4 | 0.9 |
+| npu | 62.8 | 1.04 | 64.2 | 0.63 | 0.07 | 66.0 | 1.1 |
+| cpu | 62.9 | 1.20 | 66.7 | 0.51 | 0.21 | 67.3 | -0.2 |
+
+All in ms, measured again 2026-12-31. "In a row" is the two stages one
+after the other with nothing between them. "Read" is the output taken
+from the GPU and "write" is it given to the other stage, each timed by
+itself. "Left" is the plan less those three: the threads of a run.
 
 What the numbers say:
 
@@ -431,9 +462,12 @@ What the numbers say:
   stage that had just run ran again, and a token on the GPU beside the
   encoder took 2 seconds.
 - **The copies are small here.** 2.3 MB cross from the GPU to the NPU in
-  2.4 ms, against 62.8 ms for the encoder that wrote them: milestone 3
-  can save 4% of this plan. It is worth more where a link is crossed for
-  every token than where it is crossed once for every 30 seconds of audio.
+  0.7 ms, read and written, against 62.8 ms for the encoder that wrote
+  them: milestone 3 can save 1% of this plan. The first measurement
+  called all that the plan took over its stages alone "copies", 2.4 ms:
+  more than half of that is the threads of a run. Sharing is worth more
+  where a link is crossed for every token than where it is crossed once
+  for every 30 seconds of audio.
 
 ### Milestone 2's first pair, measured
 
@@ -508,48 +542,135 @@ What the numbers say:
 
 ### Milestone 5, measured
 
-Same machine and day, `cargo run --release --example measure`: three
-stages that each decode a token of SmolLM2-135M, as three conversations
-in step, each offered the GPU in `f16`, the NPU in `int8` and the CPU in
-`int8`. 27 placements, 20 runs of each, measured in 57 seconds. The time
-of a run of all three, over the three orders of each kind of placement:
+Measured again 2026-12-31, after the review, `cargo run --release
+--example measure`: three stages that each decode a token of
+SmolLM2-135M, as three conversations in step, each offered the GPU in
+`f16`, the NPU in `int8` and the CPU in `int8`. Every placement is given
+the same work: its caches are filled by the same tokens, and the 20 runs
+that are timed are the tokens after them. The first measurement let one
+counter run on from placement to placement, so that each started where
+the last had stopped, over caches it had not filled. The time of a run
+of all three, over the three orders of each kind of placement, after 64
+tokens and after 512:
 
-| Stages on | A run, ms | From the times alone, ms |
+| Stages on | After 64, ms | After 512, ms |
 |---|---|---|
-| CPU, CPU, NPU | 15.55 to 15.79 | 13.1 |
-| NPU, NPU, CPU | 16.00 to 16.27 | 14.6 |
-| GPU, NPU, CPU | 16.15 to 16.44 | 8.6 |
-| NPU, NPU, GPU | 17.48 to 17.82 | 14.6 |
-| CPU, CPU, GPU | 18.20 to 18.58 | 13.1 |
-| GPU, GPU, and the NPU or the CPU | 19.60 to 20.26 | 17.2 |
-| CPU, CPU, CPU | 20.25 | 19.7 |
-| NPU, NPU, NPU | 23.58 | 21.9 |
-| GPU, GPU, GPU | 26.45 | 25.8 |
+| NPU, CPU, CPU | 16.10 to 16.30 | 21.69 to 22.36 |
+| NPU, NPU, CPU | 16.38 to 16.44 | 19.74 to 19.79 |
+| GPU, NPU, CPU | 16.66 to 16.80 | 20.19 to 20.37 |
+| GPU, NPU, NPU | 17.94 to 17.99 | 21.27 to 21.40 |
+| GPU, CPU, CPU | 18.99 to 19.13 | 26.20 to 26.46 |
+| GPU, GPU, and the NPU or the CPU | 20.03 to 20.29 | 23.31 to 23.77 |
+| CPU, CPU, CPU | 21.24 | 29.96 |
+| NPU, NPU, NPU | 23.95 | 29.53 |
+| GPU, GPU, GPU | 27.15 | 32.28 |
 
-A stage alone takes 8.6 ms on the GPU, 7.3 on the NPU and 6.6 on the CPU.
-The last column is what those give for a placement, with the stages of a
-device in turns and the devices at once.
+A stage alone takes 8.8 ms on the GPU, 7.5 on the NPU and 7.0 on the CPU
+after 64 tokens, and 10.7, 9.4 and 10.0 after 512. The runs of one
+placement are 1 ms apart, least to most: 15.7 to 16.7 for the fastest
+after 64. The three fastest of each column were timed twice more, 20 runs
+each, in turns. Every stage is within 2.1e-2 of the same stage on the CPU
+in `f32`, as the distance of its logits relative to their size: 1.3e-2
+to 1.6e-2 for the CPU in `int8`, 7.6e-3 to 2.1e-2 for the NPU, under
+1e-6 for the GPU in `f16`. The example takes placements within 0.05, and
+tells the distance of each beside its time.
 
 - **The times of stages alone rank the placements wrongly.** They put a
-  stage on each device first, at 8.6 ms: it is third, at 16.2. Two stages
-  on the CPU and one on the NPU are the fastest, and the GPU is in none
-  of the first two. Devices at once are what a plan is for, and devices
-  at once are not devices alone: `measure` times placements, and gives
-  the times alone beside them only to be read.
-- **Every placement is built and fed.** The count is the product of the
-  counts of candidates, 2 seconds each here. A plan of many stages has to
-  be offered fewer candidates: a search that prunes is not written.
+  stage on each device first, at 8.8 ms: it takes 16.7. Devices at once
+  are what a plan is for, and devices at once are not devices alone:
+  `measure` times placements, and gives the times alone beside them only
+  to be read.
+- **The first rows are not apart.** After 64 tokens the three mixes
+  without two stages on the GPU are within 0.7 ms of each other, and the
+  runs of each are 1 ms apart: none of them is the fastest by what was
+  measured. What is apart is a mix from a device alone: 16 ms against
+  21, 24 and 27.
+- **The placement depends on the work.** After 512 tokens two stages on
+  the NPU are ahead of two on the CPU by 2 ms, and after 64 they are
+  not: the CPU slows more with the length of the cache than the NPU
+  does. A placement is of the work it was measured with, and a file of
+  it does not say which that was: it should.
+- **Measuring is not free.** 108 seconds for 27 placements after 64
+  tokens, 416 after 512: every placement is built, fed and brought to
+  the same point. Over all three on the CPU the fastest saves 5 ms a
+  step, and has paid for its measuring after 21,000 steps; over the mix
+  next to it it saves what cannot be told from nothing. A plan of many
+  stages has to be offered fewer candidates: neither a search that
+  prunes nor a limit of time is written.
+- **In step is one kind of work.** Three stages that wait for each other
+  are timed by the run of all three. Three conversations that do not
+  wait are timed by tokens a second, and by the longest wait of one:
+  `at_once` measures the first of those, and nothing measures the
+  second yet.
 - **The file is the plan.** `measure --save` wrote it, and `measure
-  --load` ran it at 15.1 ms with no measuring. Each line has what its
-  device is, and a file for another NPU is an error on this machine, not
-  a run on whatever is called `npu` here.
+  --load` ran it with no measuring. Each line has what its device is,
+  and a file for another NPU is an error on this machine, not a run on
+  whatever is called `npu` here.
 
 With the encoder of Whisper-tiny beside two such stages, it is on the GPU
 in all of the 9 fastest placements, at 65 ms a run with the tokens on the
 CPU or the NPU, 71.5 with one of them on the GPU too, and 78.5 with both.
 
-Milestone 3 waits. Shared memory saves 4% of the one plan measured with a
+Milestone 3 waits. Shared memory saves 1% of the one plan measured with a
 link, and needs buffers at offsets of an import from Meganeura.
+
+### Milestone 6's first step, measured
+
+Same machine, 2026-12-31, `cargo run --release --example handoff`:
+SmolLM2-135M reads a prompt of 64 tokens at once on one device, the keys
+and values it leaves are read, padded to the 1024 rows of the caches and
+stored in a decoder on another, and 128 tokens are decoded there. 2.9 MB
+of keys and values are of the prompt, and 47 MB are sent. Every request
+decodes the tokens that the CPU writes in `f32`. Medians of 5 requests,
+in ms:
+
+| Prompt on | Tokens on | Prompt | Handoff | A token | 8 tokens | 32 tokens | 128 tokens |
+|---|---|---|---|---|---|---|---|
+| a token at a time | gpu0 `f16` | 579 | | 9.35 | 652 | 870 | 1777 |
+| a token at a time | npu `int8` | 447 | | 7.40 | 504 | 678 | 1392 |
+| a token at a time | cpu `int8` | 436 | | 7.37 | 493 | 664 | 1380 |
+| gpu0 `f16` | gpu0 `f16` | 19.6 | 17.0 | 9.34 | 107 | 327 | 1235 |
+| gpu0 `f16` | npu `int8` | 43.0 | 13.0 | 7.41 | 118 | 291 | 1007 |
+| gpu0 `f16` | cpu `int8` | 42.9 | 12.0 | 7.39 | 113 | 285 | 1004 |
+| npu `int8` | gpu0 `f16` | 45.6 | 16.3 | 9.43 | 140 | 364 | 1272 |
+| npu `int8` | npu `int8` | 46.4 | 4.1 | 7.37 | 109 | 281 | 995 |
+| npu `int8` | cpu `int8` | 44.5 | 3.9 | 7.38 | 104 | 274 | 992 |
+| cpu `int8` | gpu0 `f16` | 115 | 14.5 | 9.48 | 224 | 447 | 1359 |
+| cpu `int8` | npu `int8` | 114 | 4.2 | 7.37 | 175 | 348 | 1062 |
+| cpu `int8` | cpu `int8` | 110 | 3.9 | 7.39 | 171 | 341 | 1064 |
+
+The first logits after the prompt are within 1.7e-2 of the CPU's in
+`f32` in every row, and 1e-4 on the GPU alone; every row writes 128 or
+all of the 129 tokens that the CPU writes in `f32`. The test
+`caches_move_between_devices` holds a small model to the same, in both
+directions between every two devices of the machine.
+
+- **The caches move, with the calls a stage already had.** A decoder
+  goes on over caches that another device filled, in another precision,
+  as it does over its own.
+- **Reading the prompt at once is what pays.** 64 tokens take 20 ms on
+  the GPU, 45 on the NPU and 110 on the CPU, against 436 to 579 a token
+  at a time, which is what the `smollm2` example did. That is on one
+  device as on two: 128 tokens in 995 ms on the NPU alone.
+- **The handoff is small, and is not the bytes.** 4 ms between the NPU
+  and the CPU for 47 MB, 12 to 17 ms with the GPU at an end of it. With
+  caches of 128 rows, 5.9 MB, it is 0.8 ms and 10 to 13: with the GPU
+  most of it is 60 outputs read and 60 parameters written, one call
+  each. Sending the rows of the prompt only, or sharing the cache in
+  place, saves 4 ms of a request between the NPU and the CPU.
+- **Two devices are not ahead of one.** The NPU for the prompt and the
+  CPU for the tokens is first at every length, by 3 ms of 995 over the
+  NPU alone at 128 tokens and by 3 ms of 107 over the GPU alone at 8:
+  less than two runs of a row differ by. A token costs the NPU and the
+  CPU the same here, so nothing is gained by where it is decoded.
+- **The pair that should win does not.** The GPU reads the prompt in
+  19.6 ms and the CPU decodes a token in 7.4, which is 91 ms for 8
+  tokens with the handoff. Measured, the prompt takes the GPU 43 ms
+  whenever the tokens are on the CPU or the NPU, with 8 tokens as with
+  128: the cores that decode are the ones that feed the GPU and read it
+  back. See the open question on the cores of a stage of the CPU.
+- **Not measured:** the memory of the weights, which are held twice, and
+  a full checkpoint's text beyond the 129 tokens compared.
 
 ### Milestone 4, measured
 
@@ -609,12 +730,20 @@ for yet.
   share. A GPU takes submissions from several sessions in turn by itself:
   whether two stages on one GPU are better left to it is not measured.
 - **Threads of a run.** A run of several stages starts a thread for each
-  and ends them with the run. What that costs is not measured apart from
-  the copies in the table above; threads that live as long as the pipeline
+  and ends them with the run. That is about 1 ms of a run of two stages
+  (the link table above); threads that live as long as the pipeline
   would save it where a plan runs for every token.
 - **The cores a stage of the CPU takes.** npu's CPU session uses every
   core, and so slows the GPU that it runs beside by a half (the stream
   above). Fewer threads for a stage that overlaps another device may
   give more in all: not measured, and npu has no such option yet.
+- **What bounds a measuring.** `Plan::measure` tries every placement,
+  and the count is a product. A limit of trials or of time, and a way to
+  say which placements to leave out before they are built, are not
+  written.
+- **Replicas of a conversation.** `Replicas` refuses a graph that keeps
+  a cache, since what it returns would depend on which replica had the
+  inputs before. Streams that each stay with a replica, with a reset
+  between them, are not written.
 - **Training** is out of scope: Meganeura trains on one GPU, and nothing
   here changes that.
