@@ -1274,6 +1274,7 @@ dependencies = [
 [[package]]
 name = "meganeura"
 version = "0.3.0"
+source = "git+https://github.com/kvark/meganeura?rev=c60bf7cf6c179c0c356f185dfa1d348abc0855e3#c60bf7cf6c179c0c356f185dfa1d348abc0855e3"
 dependencies = [
  "blade-graphics",
  "blade-macros",
@@ -1394,6 +1395,7 @@ dependencies = [
 [[package]]
 name = "npu"
 version = "0.1.0"
+source = "git+https://github.com/kvark/npu?rev=3003290c98b33a92912e2d2c5c15d1991c594f7b#3003290c98b33a92912e2d2c5c15d1991c594f7b"
 dependencies = [
  "libc",
  "log",
