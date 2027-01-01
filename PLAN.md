@@ -235,7 +235,7 @@ Mechanisms only, each a small PR to its library.
 | Meganeura | `Graph::decompose_where` public, for the lowering | Merged as its PR #484 |
 | Meganeura | A session on a chosen GPU, by context | There: `SessionConfig::gpu` |
 | Meganeura | Submit and wait as separate calls | There: `step` and `wait` |
-| Meganeura | A wait that returns the failure of the device | Missing: `wait` logs it, `wait_checked` is private. One line makes it public, on the branch `checked-wait` of the checkout beside this one, not yet a PR. Until then a GPU that fails a wait is a run that passes, and is timed |
+| Meganeura | A wait that returns the failure of the device | Missing: `wait` logs it, `wait_checked` is private. Its PR #486 makes it public, open. Until then a GPU that fails a wait is a run that passes, and is timed |
 | Blade | A GPU opened by what it is, not by an id that two boards of a model share | Missing: Vulkan's device id repeats, and Metal opens its default GPU whatever the id. Until then heteroneura lists only the first GPU of an id, and checks that the context that opens has the name that was listed |
 | Meganeura | An error from building a session, not a panic | Missing: heteroneura catches the panic to name the stage |
 | npu | An error from a run over an input it cannot take, not a panic | Missing: an id past the rows of a table panics in its lookup. heteroneura catches the panic, and the run fails |
