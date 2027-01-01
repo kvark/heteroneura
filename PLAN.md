@@ -219,13 +219,13 @@ Mechanisms only, each a small PR to its library.
 | npu | Import memory for states and inputs, next to `export` | Missing |
 | npu | Its PRs #57, #65 and #66 merged | Open; heteroneura builds on the branch of #66 |
 | npu | A session that runs again after the NPU was suspended | Missing, a bug: npu's issue #68, see below |
-| Meganeura | `Graph::decompose_where` public, for the lowering | Its PR #484, open; heteroneura builds on its branch `decompose-where` |
+| Meganeura | `Graph::decompose_where` public, for the lowering | Merged as its PR #484 |
 | Meganeura | A session on a chosen GPU, by context | There: `SessionConfig::gpu` |
 | Meganeura | Submit and wait as separate calls | There: `step` and `wait` |
 | Meganeura | A wait that returns the failure of the device | Missing: `wait` logs it, `wait_checked` is private |
 | Meganeura | An error from building a session, not a panic | Missing: heteroneura catches the panic to name the stage |
 | Meganeura | Its GPUs listed without a second pin of Blade | Missing: heteroneura pins the revision of Blade that Meganeura does, to call `Context::enumerate` |
-| Meganeura | Whisper's decoder as a graph, beside its encoder | Written, with the mel front end, on the branch `whisper-decoder` of the checkout beside this one, over that of #484: not yet a PR |
+| Meganeura | Whisper's decoder as a graph, beside its encoder | Its PR #485, open, with the mel front end; heteroneura builds on its branch `whisper-decoder` |
 | npu | Kernels for what a decoder does to one row | Missing: of Whisper's decoder the NPU leaves to the CPU every sum with a bias, every GELU, both attentions and the logits, and a token takes 3 times what the CPU alone needs |
 | Meganeura | What joins SmolVLA's vision to its action expert, as graphs | Missing: the expert reads keys and values that no graph writes, and the pixel shuffle after the vision encoder is the host's |
 | Meganeura | External buffers bound to a slot | There: `bind_external_buffer`, a whole import a slot |
@@ -302,7 +302,7 @@ Each ends with a measurement against every device alone, on the Ryzen 7
    than one.
 
 inferena gets heteroneura as an engine, so that every plan is a row
-beside each device alone, once Meganeura's PR #484 and npu's #65 and #66
+beside each device alone, once Meganeura's PR #485 and npu's #65 and #66
 are merged: inferena pins both libraries by revision, and heteroneura
 needs revisions that have them.
 
