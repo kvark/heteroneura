@@ -1,9 +1,10 @@
 //! The devices of the machine: its GPUs, its NPU and its CPU.
 
 use std::{
+    collections::HashMap,
     fmt,
     str::FromStr,
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, OnceLock},
 };
 
 use crate::Error;
@@ -67,6 +68,9 @@ enum Target {
     Gpu {
         /// The id Blade creates a context by.
         id: u32,
+        /// The name the GPU was listed with, which the context that opens
+        /// is to have.
+        listed: String,
         /// The context of the GPU, made by the first stage on it and shared
         /// by the others.
         context: Mutex<Option<Arc<blade_graphics::Context>>>,
@@ -79,8 +83,9 @@ struct Inner {
     name: String,
     description: String,
     target: Target,
-    /// The stages that pipelines run on the device, one at a time.
-    turns: Turns,
+    /// The stages that pipelines run on the device, one at a time: the
+    /// same turns for the device however many times it is listed.
+    turns: Arc<Turns>,
 }
 
 /// Whose turn it is on a device: stages take it in the order they ask, so
@@ -112,12 +117,22 @@ pub struct Device {
 
 impl Device {
     fn new(name: String, description: String, target: Target) -> Self {
+        // A device is one, whichever call of `devices` listed it.
+        static TURNS: OnceLock<Mutex<HashMap<String, Arc<Turns>>>> = OnceLock::new();
+        let key = match target {
+            Target::Gpu { id, ref listed, .. } => format!("gpu {id} {listed}"),
+            Target::Npu => "npu".to_string(),
+            Target::Cpu => "cpu".to_string(),
+        };
+        let mut turns = (TURNS.get_or_init(Default::default).lock())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let turns = turns.entry(key).or_default().clone();
         Self {
             inner: Arc::new(Inner {
                 name,
                 description,
                 target,
-                turns: Turns::default(),
+                turns,
             }),
         }
     }
@@ -170,7 +185,12 @@ impl Device {
     /// first call, and an error for a device that is not a GPU or does not
     /// open.
     pub fn gpu_context(&self) -> Result<Arc<blade_graphics::Context>, Error> {
-        let Target::Gpu { id, ref context } = self.inner.target else {
+        let Target::Gpu {
+            id,
+            ref listed,
+            ref context,
+        } = self.inner.target
+        else {
             return Err(Error::NoDevice {
                 device: self.inner.name.clone(),
                 reason: "it is not a GPU, and has no context".to_string(),
@@ -189,6 +209,15 @@ impl Device {
                 device: self.inner.name.clone(),
                 reason: format!("{} does not open: {error:?}", self.inner.description),
             })?;
+        // Blade opens by an id, and where it has no way to it opens the
+        // default GPU: a context of another GPU is not this device.
+        let opened = &created.device_information().device_name;
+        if opened != listed {
+            return Err(Error::NoDevice {
+                device: self.inner.name.clone(),
+                reason: format!("asked to open '{listed}', Blade opened '{opened}'"),
+            });
+        }
         let created = Arc::new(created);
         *context = Some(created.clone());
         Ok(created)
@@ -231,7 +260,7 @@ pub struct Devices {
 /// opened yet: a GPU opens with its first stage, the NPU with each of its
 /// stages.
 pub fn devices() -> Devices {
-    let mut found = Vec::new();
+    let mut found = Vec::<(bool, u32, String, String)>::new();
     let mut rejected = Vec::new();
     match blade_graphics::Context::enumerate() {
         Ok(reports) => {
@@ -245,10 +274,23 @@ pub fn devices() -> Devices {
                     description.push_str(", software");
                 }
                 match report.status {
+                    // Blade opens a GPU by this id, which two boards of one
+                    // model share: it has no way to the second of them.
+                    blade_graphics::DeviceReportStatus::Available { .. }
+                        if found.iter().any(|&(_, id, ..)| id == report.device_id) =>
+                    {
+                        let reason = format!(
+                            "its id {:#x} is that of a GPU listed before it, and Blade \
+                             opens a GPU by its id",
+                            report.device_id
+                        );
+                        rejected.push((description, reason))
+                    }
                     blade_graphics::DeviceReportStatus::Available { .. } => found.push((
                         information.is_software_emulated,
                         report.device_id,
                         description,
+                        information.device_name,
                     )),
                     blade_graphics::DeviceReportStatus::Rejected(reason) => {
                         rejected.push((description, reason))
@@ -261,9 +303,10 @@ pub fn devices() -> Devices {
     // Stable: GPUs keep the order of the system among their kind.
     found.sort_by_key(|&(software, ..)| software);
     let gpus = (found.into_iter().enumerate())
-        .map(|(index, (_, id, description))| {
+        .map(|(index, (_, id, description, listed))| {
             let target = Target::Gpu {
                 id,
+                listed,
                 context: Mutex::new(None),
             };
             Device::new(format!("gpu{index}"), description, target)
@@ -384,5 +427,26 @@ impl fmt::Display for Devices {
             writeln!(f, "no NPU: {why}")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device listed twice is one device: its stages take turns on it
+    /// whichever listing they were made from.
+    #[test]
+    fn a_device_listed_twice_has_one_queue() {
+        let (first, second) = (devices(), devices());
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert_eq!(a, b);
+            assert!(Arc::ptr_eq(&a.inner.turns, &b.inner.turns), "{a}");
+        }
+        let (cpu, gpus) = (first.cpu(), first.gpus());
+        assert!(
+            gpus.iter()
+                .all(|gpu| !Arc::ptr_eq(&gpu.inner.turns, &cpu.inner.turns))
+        );
     }
 }

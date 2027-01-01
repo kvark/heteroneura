@@ -41,13 +41,17 @@ pub enum Error {
     /// The plan does not hold together: a connection between what is not
     /// there or of different sizes, or stages that feed each other.
     Plan { reason: String },
-    /// The device failed a run of the stage. Its outputs and caches are of
-    /// no use until the caches are set again and a run succeeds.
+    /// The device failed a run of the stage, or the stage panicked in it.
+    /// Its outputs and caches are of no use until the caches are set again
+    /// and a run succeeds.
     Run {
         stage: String,
         device: String,
         reason: String,
     },
+    /// A stage of a pipeline was run with nothing to read from a
+    /// connection: the stage it reads from has not run, or failed since.
+    Unfed { link: String, reason: String },
 }
 
 impl fmt::Display for Error {
@@ -112,6 +116,10 @@ impl fmt::Display for Error {
                 ref device,
                 ref reason,
             } => write!(f, "stage '{stage}': {device} failed the run: {reason}"),
+            Self::Unfed {
+                ref link,
+                ref reason,
+            } => write!(f, "nothing to read from {link}: {reason}"),
         }
     }
 }

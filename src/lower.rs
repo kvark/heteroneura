@@ -533,6 +533,15 @@ pub(crate) fn lower(graph: &Graph, precision: Precision) -> Result<Lowered, Vec<
             };
         }
     }
+    // An output is read as the graph shapes it: a parameter that is one
+    // is stored that way, whatever else reads it. A cache stays the state
+    // it has to be, and is read as such.
+    for &output in graph.outputs() {
+        let slot = &mut roles[output as usize];
+        if *slot != Some(Role::Cache) {
+            *slot = Some(Role::Value);
+        }
+    }
     // Caches attention reads, by head.
     let mut cache_heads = HashMap::new();
     for node in nodes {

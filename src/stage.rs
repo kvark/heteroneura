@@ -1,12 +1,16 @@
 //! A graph compiled for one device.
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::HashMap,
+    fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 
 use meganeura::graph::{DType, Graph, Op};
 
 use crate::{
     Device, DeviceKind, Error, Precision,
-    engine::{Engine, GpuEngine, NpuEngine},
+    engine::{Engine, GpuEngine, NpuEngine, panic_message},
     placement::Placed,
 };
 
@@ -264,7 +268,12 @@ impl Stage {
     /// here. [`Self::wait`] ends it either way.
     pub fn submit(&mut self) -> Result<(), Error> {
         self.wait()?;
-        (self.engine.submit()).map_err(|reason| self.run_error(reason))?;
+        // The libraries panic where an input is not one they can run, as
+        // an id past the rows of a table: that is a run that failed.
+        let engine = &mut self.engine;
+        catch_unwind(AssertUnwindSafe(|| engine.submit()))
+            .unwrap_or_else(|panic| Err(format!("it panicked: {}", panic_message(panic))))
+            .map_err(|reason| self.run_error(reason))?;
         self.submitted = true;
         Ok(())
     }
@@ -272,7 +281,10 @@ impl Stage {
     /// Waits for the run that [`Self::submit`] started, if one is going.
     pub fn wait(&mut self) -> Result<(), Error> {
         if std::mem::take(&mut self.submitted) {
-            (self.engine.wait()).map_err(|reason| self.run_error(reason))?;
+            let engine = &mut self.engine;
+            catch_unwind(AssertUnwindSafe(|| engine.wait()))
+                .unwrap_or_else(|panic| Err(format!("it panicked: {}", panic_message(panic))))
+                .map_err(|reason| self.run_error(reason))?;
         }
         Ok(())
     }

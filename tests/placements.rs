@@ -313,3 +313,44 @@ fn measuring_what_cannot_run_is_an_error() {
         other => panic!("{:?}", other.map(|measured| measured.to_string())),
     }
 }
+
+/// What is measured reads back as its best placement, with trials that
+/// failed for reasons of several lines among the comments.
+#[test]
+fn a_trial_that_failed_in_lines_is_a_comment() {
+    let _machine = machine();
+    let cpu = heteroneura::devices().cpu();
+    let mut plan = Plan::new();
+    let a = plan.stage("first", first(), &cpu);
+    let bf16 = StageOptions {
+        precision: Some(Precision::Bf16),
+        strict: false,
+    };
+    plan.candidate(a, &cpu, bf16);
+    let trial = std::cell::Cell::new(0);
+    let measured = plan
+        .measure(
+            1,
+            |pipeline| {
+                trial.set(trial.get() + 1);
+                let stage = pipeline.stage_mut(a);
+                for (name, data) in weights(&first()) {
+                    stage.set_parameter(&name, &data)?;
+                }
+                stage.set_input("x", &input())
+            },
+            |pipeline| match trial.get() {
+                1 => Err(Error::Run {
+                    stage: "first".into(),
+                    device: "cpu".into(),
+                    reason: "one\ntwo\nfirst on cpu (a CPU) in f32".into(),
+                }),
+                _ => pipeline.run(),
+            },
+        )
+        .unwrap();
+    let text = measured.to_string();
+    assert!(text.contains("\n#   two\n#   first on cpu"), "{text}");
+    assert_eq!(&text.parse::<Placement>().unwrap(), measured.best());
+    assert_eq!(measured.best().stages[0].precision, Precision::Bf16);
+}

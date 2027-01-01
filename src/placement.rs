@@ -119,9 +119,24 @@ impl FromStr for Placement {
 pub struct Trial {
     pub placement: Placement,
     /// The median time of the work, or why there is none: a device that
-    /// did not take its stage, or failed a run.
+    /// did not take its stage or failed a run, or results that the caller
+    /// did not take.
     pub time: Result<Duration, String>,
+    /// The least and the most of the times that `time` is the median of.
+    pub range: Option<(Duration, Duration)>,
+    /// How many times the work was timed: more for the placements that
+    /// were timed again beside each other.
+    pub runs: usize,
+    /// What the caller's check said of the results, if it said anything.
+    pub note: String,
 }
+
+/// The placements that are timed again at the end, and how many times:
+/// the fastest few, one after another in an order that turns around, so
+/// that what the machine was doing for a while is not the difference
+/// between them.
+const FINALISTS: usize = 3;
+const ROUNDS: usize = 2;
 
 /// What [`Plan::measure`] found. Printed, it is the fastest placement,
 /// then as comments every placement tried with its time, and every stage
@@ -162,15 +177,25 @@ fn ms(time: Duration) -> String {
     format!("{:.2} ms", time.as_secs_f64() * 1e3)
 }
 
+/// A reason with every line of it a comment, as the first is: a device
+/// that refuses a strict stage lists what it leaves to the CPU in lines.
+fn commented(why: &str) -> String {
+    why.replace('\n', "\n#   ")
+}
+
 impl fmt::Display for Measured {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.best())?;
         writeln!(
             f,
-            "# {} for the work, the least of {} placements, each the median of {} runs",
+            "# {} for the work, the least of {} placements, each the median of {} runs;",
             ms(self.time()),
             self.trials.len(),
             self.runs
+        )?;
+        writeln!(
+            f,
+            "# the fastest {FINALISTS} were timed {ROUNDS} times more, in turns. Least to most in brackets."
         )?;
         let width = (self.trials.iter())
             .filter_map(|trial| trial.time.as_ref().ok())
@@ -181,8 +206,20 @@ impl fmt::Display for Measured {
         for trial in &self.trials {
             let stages: Vec<String> = trial.placement.stages.iter().map(Placed::short).collect();
             match trial.time {
-                Ok(time) => writeln!(f, "# {:>width$}  {}", ms(time), stages.join(", "))?,
+                Ok(time) => {
+                    write!(f, "# {:>width$}", ms(time))?;
+                    if let Some((least, most)) = trial.range {
+                        let (least, most) = (least.as_secs_f64() * 1e3, most.as_secs_f64() * 1e3);
+                        write!(f, " [{least:.2} to {most:.2}, of {}]", trial.runs)?;
+                    }
+                    write!(f, "  {}", stages.join(", "))?;
+                    match trial.note.is_empty() {
+                        true => writeln!(f)?,
+                        false => writeln!(f, ": {}", commented(&trial.note))?,
+                    }
+                }
                 Err(ref why) => {
+                    let why = commented(why);
                     writeln!(f, "# {:>width$}  {}: {why}", "failed", stages.join(", "))?
                 }
             }
@@ -191,7 +228,10 @@ impl fmt::Display for Measured {
         for (placed, time) in &self.alone {
             match *time {
                 Ok(time) => writeln!(f, "# {:>width$}  {}", ms(time), placed.short())?,
-                Err(ref why) => writeln!(f, "# {:>width$}  {}: {why}", "failed", placed.short())?,
+                Err(ref why) => {
+                    let why = commented(why);
+                    writeln!(f, "# {:>width$}  {}: {why}", "failed", placed.short())?
+                }
             }
         }
         Ok(())
@@ -203,15 +243,39 @@ fn median(times: &mut [Duration]) -> Duration {
     times[times.len() / 2]
 }
 
-/// The median time of `runs` calls.
-fn time(runs: usize, mut call: impl FnMut() -> Result<(), Error>) -> Result<Duration, Error> {
+/// The times of `runs` calls.
+fn times(runs: usize, mut call: impl FnMut() -> Result<(), Error>) -> Result<Vec<Duration>, Error> {
     let mut times = Vec::with_capacity(runs);
     for _ in 0..runs {
         let start = Instant::now();
         call()?;
         times.push(start.elapsed());
     }
-    Ok(median(&mut times))
+    Ok(times)
+}
+
+/// The median time of `runs` calls.
+fn time(runs: usize, call: impl FnMut() -> Result<(), Error>) -> Result<Duration, Error> {
+    Ok(median(&mut times(runs, call)?))
+}
+
+impl Trial {
+    fn failed(placement: Placement, why: String) -> Self {
+        Self {
+            placement,
+            time: Err(why),
+            range: None,
+            runs: 0,
+            note: String::new(),
+        }
+    }
+
+    /// The median and the range of times, which are not none.
+    fn timed(&mut self, mut times: Vec<Duration>) {
+        self.time = Ok(median(&mut times));
+        self.range = Some((times[0], times[times.len() - 1]));
+        self.runs = times.len();
+    }
 }
 
 impl Plan {
@@ -296,10 +360,21 @@ impl Plan {
     /// For each placement the pipeline is built anew, `prepare` stores
     /// its parameters and inputs, and `work` is called once unmeasured
     /// and then `runs` times: [`Pipeline::run`] is the work of a plan that
-    /// runs every stage once. A device that does not take its stage, or
-    /// fails the work, makes a trial without a time; an error of
-    /// `prepare` ends the measuring. It is an error for no placement to
-    /// run.
+    /// runs every stage once. Every placement is to be given the same
+    /// work: `prepare` is where what the work counts starts over, and
+    /// where caches are filled as the work expects them. A device that
+    /// does not take its stage, or fails the work, makes a trial without
+    /// a time; an error of `prepare` ends the measuring. It is an error
+    /// for no placement to run.
+    ///
+    /// The fastest few placements are then timed again, in turns, and
+    /// their times are of those runs: see [`Trial::range`] for how far the
+    /// runs of one placement are apart, which is how far two placements
+    /// have to be for one to be the faster.
+    ///
+    /// Any results are taken: a stage in `int8` is timed beside one in
+    /// `f32` that is closer to the model. [`Plan::measure_qualified`]
+    /// leaves out the placements whose results are not good enough.
     ///
     /// This is a step to ask for, and what it returns is to be saved:
     /// [`Plan::place`] puts a plan where a saved placement says, with no
@@ -308,35 +383,71 @@ impl Plan {
     pub fn measure(
         &self,
         runs: usize,
+        prepare: impl FnMut(&mut Pipeline) -> Result<(), Error>,
+        work: impl FnMut(&mut Pipeline) -> Result<(), Error>,
+    ) -> Result<Measured, Error> {
+        self.measure_qualified(runs, prepare, work, |_| Ok(String::new()))
+    }
+
+    /// [`Plan::measure`] of the placements whose results `qualify` takes.
+    /// It is called for each placement after the first call of `work`,
+    /// outside of what is timed, to read what the stages gave. Its error
+    /// is why the placement is not one to choose, which makes a trial
+    /// without a time; what it returns otherwise is kept as
+    /// [`Trial::note`], to say how good the results are beside the time.
+    pub fn measure_qualified(
+        &self,
+        runs: usize,
         mut prepare: impl FnMut(&mut Pipeline) -> Result<(), Error>,
         mut work: impl FnMut(&mut Pipeline) -> Result<(), Error>,
+        mut qualify: impl FnMut(&mut Pipeline) -> Result<String, String>,
     ) -> Result<Measured, Error> {
         let runs = runs.max(1);
         let order = self.order()?;
         let counts: Vec<usize> = self.stages.iter().map(|s| 1 + s.others.len()).collect();
-        let mut trials = Vec::new();
+        let mut trials = Vec::<(Vec<usize>, Trial)>::new();
         // Each stage on each of its candidates: the time alone, once it
-        // has run, or why its device did not take it.
+        // has run, or what its device lacks for it.
         let mut refused: HashMap<(usize, usize), String> = HashMap::new();
         let mut alone: HashMap<(usize, usize), Result<Duration, String>> = HashMap::new();
 
         let mut choice = vec![0; counts.len()];
         loop {
-            let placement = self.chosen(&choice);
+            let mut trial = Trial::failed(self.chosen(&choice), String::new());
             let known = (choice.iter().enumerate()).find_map(|(s, &c)| refused.get(&(s, c)));
-            let time = match known {
-                Some(why) => Err(why.clone()),
+            match known {
+                Some(why) => trial.time = Err(why.clone()),
                 None => match self.pipeline(&choice, &order) {
                     Err((stage, error)) => {
                         let why = error.to_string();
-                        refused.insert((stage, choice[stage]), why.clone());
-                        Err(why)
+                        // What a device lacks for a stage, it lacks beside
+                        // any other stage. One it refuses for another
+                        // reason may be for want of the room the stages
+                        // before it took: that is tried again.
+                        if matches!(
+                            error,
+                            Error::Precision { .. }
+                                | Error::Unsupported { .. }
+                                | Error::HostOperations { .. }
+                        ) {
+                            refused.insert((stage, choice[stage]), why.clone());
+                        }
+                        trial.time = Err(why);
                     }
                     Ok(mut pipeline) => {
                         prepare(&mut pipeline)?;
-                        let timed =
-                            work(&mut pipeline).and_then(|()| time(runs, || work(&mut pipeline)));
-                        if timed.is_ok() {
+                        let timed = (work(&mut pipeline).map_err(|error| error.to_string()))
+                            .and_then(|()| qualify(&mut pipeline))
+                            .and_then(|note| {
+                                trial.note = note;
+                                times(runs, || work(&mut pipeline))
+                                    .map_err(|error| error.to_string())
+                            });
+                        match timed {
+                            Ok(times) => trial.timed(times),
+                            Err(why) => trial.time = Err(why),
+                        }
+                        if trial.time.is_ok() {
                             // Stages of the NPU first: one that idles for
                             // seconds while the others are timed may not
                             // run again (npu's issue #68).
@@ -352,21 +463,20 @@ impl Plan {
                                 });
                             }
                         }
-                        timed.map_err(|error| error.to_string())
                     }
                 },
             };
             log::info!(
                 "measured {}: {}",
-                (placement.stages.iter().map(Placed::short))
+                (trial.placement.stages.iter().map(Placed::short))
                     .collect::<Vec<_>>()
                     .join(", "),
-                match time {
+                match trial.time {
                     Ok(time) => ms(time),
                     Err(ref why) => why.clone(),
                 }
             );
-            trials.push(Trial { placement, time });
+            trials.push((choice.clone(), trial));
 
             // The next choice, the last stage's candidates turning fastest.
             let Some(turn) = (0..counts.len()).rev().find(|&s| choice[s] + 1 < counts[s]) else {
@@ -377,11 +487,12 @@ impl Plan {
         }
 
         // Those that ran, the fastest first, each kind in the order tried.
-        trials.sort_by_key(|trial| match trial.time {
+        let by_time = |trial: &(Vec<usize>, Trial)| match trial.1.time {
             Ok(time) => (false, time),
             Err(_) => (true, Duration::ZERO),
-        });
-        if let Err(ref why) = trials[0].time {
+        };
+        trials.sort_by_key(by_time);
+        if let Err(ref why) = trials[0].1.time {
             return Err(Error::Plan {
                 reason: format!(
                     "no placement of {} ran, the first because: {why}",
@@ -389,6 +500,51 @@ impl Plan {
                 ),
             });
         }
+
+        // The fastest few again, beside each other: a placement that was
+        // timed while the machine was busier than for the others is not
+        // slower for it.
+        let finalists = (trials.iter().take(FINALISTS))
+            .filter(|trial| trial.1.time.is_ok())
+            .count();
+        if finalists > 1 {
+            let mut again = vec![Ok(Vec::new()); finalists];
+            for round in 0..ROUNDS {
+                let mut turns: Vec<usize> = (0..finalists).collect();
+                if round % 2 == 1 {
+                    turns.reverse();
+                }
+                for finalist in turns {
+                    let Ok(ref mut all) = again[finalist] else {
+                        continue;
+                    };
+                    let timed = match self.pipeline(&trials[finalist].0, &order) {
+                        Err((_, error)) => Err(error),
+                        Ok(mut pipeline) => {
+                            prepare(&mut pipeline)?;
+                            work(&mut pipeline).and_then(|()| times(runs, || work(&mut pipeline)))
+                        }
+                    };
+                    match timed {
+                        Ok(times) => all.extend(times),
+                        Err(error) => again[finalist] = Err(error.to_string()),
+                    }
+                }
+            }
+            for (trial, again) in trials.iter_mut().zip(again) {
+                match again {
+                    Ok(times) => trial.1.timed(times),
+                    Err(why) => trial.1.time = Err(format!("it ran once, and then: {why}")),
+                }
+            }
+            trials.sort_by_key(by_time);
+            if let Err(ref why) = trials[0].1.time {
+                return Err(Error::Plan {
+                    reason: format!("no placement ran twice, the first because: {why}"),
+                });
+            }
+        }
+        let trials: Vec<Trial> = trials.into_iter().map(|(_, trial)| trial).collect();
         let mut alone: Vec<_> = alone.into_iter().collect();
         alone.sort_by_key(|&((stage, candidate), _)| (stage, candidate));
         let alone = (alone.into_iter())

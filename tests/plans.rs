@@ -340,3 +340,143 @@ fn plans_that_do_not_hold_are_errors() {
     };
     assert_eq!(stage, "top");
 }
+
+/// `y = relu(x)` of one value.
+fn relu() -> Graph {
+    let mut g = Graph::new();
+    let x = g.input("x", &[1, 1]);
+    let y = g.relu(x);
+    g.set_outputs(vec![y]);
+    g
+}
+
+/// A row of a table of two: an id past them is a run that fails, by a
+/// panic of the library that looks it up.
+fn lookup() -> Graph {
+    let mut g = Graph::new();
+    let ids = g.input_u32("ids", &[1]);
+    let table = g.parameter("table", &[2, 1]);
+    let y = g.embedding(ids, table);
+    g.set_outputs(vec![y]);
+    g
+}
+
+/// A stage runs over what the stage before it wrote, and it is an error
+/// for that to be nothing: a run of it alone first, or again over what it
+/// never read.
+#[test]
+fn stages_with_nothing_to_read_are_errors() {
+    let _machine = machine();
+    for device in heteroneura::devices().iter() {
+        let mut plan = Plan::new();
+        let a = plan.stage("a", relu(), device);
+        let b = plan.stage("b", relu(), device);
+        plan.connect(a.output(0), b.input("x"));
+        let mut pipeline = plan.build().unwrap_or_else(|error| panic!("{error}"));
+        pipeline.stage_mut(a).set_input("x", &[5.0]).unwrap();
+        for unfed in [pipeline.run_only(&[b]), pipeline.run_again(&[b])] {
+            match unfed {
+                Err(Error::Unfed { link, reason }) => {
+                    assert_eq!(link, "a.0 -> b.x");
+                    assert!(reason.starts_with("'a' "), "{reason}");
+                }
+                other => panic!("{device}: {other:?}"),
+            }
+        }
+
+        // Once written, the values are there for every run that follows,
+        // and a run again is over the ones that were read.
+        pipeline.run_only(&[a]).unwrap();
+        pipeline.run_only(&[b]).unwrap();
+        assert_eq!(pipeline.stage_mut(b).output(0).unwrap(), [5.0]);
+        pipeline.stage_mut(a).set_input("x", &[7.0]).unwrap();
+        pipeline.run_only(&[a]).unwrap();
+        pipeline.run_again(&[b]).unwrap();
+        assert_eq!(pipeline.stage_mut(b).output(0).unwrap(), [5.0]);
+        pipeline.run_only(&[b]).unwrap();
+        assert_eq!(pipeline.stage_mut(b).output(0).unwrap(), [7.0]);
+        pipeline.run_only(&[b]).unwrap();
+        assert_eq!(pipeline.stage_mut(b).output(0).unwrap(), [7.0]);
+    }
+}
+
+/// A stage that panics is a run that failed: the stages that wait for it
+/// are told, in a chain and where several read it, and what it wrote
+/// before is not read in its place.
+#[test]
+fn a_stage_that_panics_fails_its_run() {
+    let _machine = machine();
+    let cpu = heteroneura::devices().cpu();
+    let mut plan = Plan::new();
+    let a = plan.stage("a", lookup(), &cpu);
+    let b = plan.stage("b", relu(), &cpu);
+    let c = plan.stage("c", relu(), &cpu);
+    let d = plan.stage("d", relu(), &cpu);
+    plan.connect(a.output(0), b.input("x"));
+    plan.connect(a.output(0), c.input("x"));
+    plan.connect(b.output(0), d.input("x"));
+    let mut pipeline = plan.build().unwrap_or_else(|error| panic!("{error}"));
+    pipeline
+        .stage_mut(a)
+        .set_parameter("table", &[1.0, 2.0])
+        .unwrap();
+
+    pipeline.stage_mut(a).set_input_u32("ids", &[1]).unwrap();
+    pipeline.run().unwrap();
+    assert_eq!(pipeline.stage_mut(d).output(0).unwrap(), [2.0]);
+
+    pipeline.stage_mut(a).set_input_u32("ids", &[3]).unwrap();
+    match pipeline.run() {
+        Err(Error::Run {
+            stage,
+            device,
+            reason,
+        }) => {
+            assert_eq!((stage.as_str(), device.as_str()), ("a", "cpu"));
+            assert!(reason.contains("panicked"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // What it wrote for the id before is not what was asked for.
+    for reader in [b, c] {
+        match pipeline.run_only(&[reader]) {
+            Err(Error::Unfed { reason, .. }) => assert!(reason.contains("failed"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    // The stage alone says the same, with no pipeline to catch it.
+    match pipeline.stage_mut(a).run() {
+        Err(Error::Run { reason, .. }) => assert!(reason.contains("panicked"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+
+    pipeline.stage_mut(a).set_input_u32("ids", &[0]).unwrap();
+    pipeline.run().unwrap();
+    assert_eq!(pipeline.stage_mut(d).output(0).unwrap(), [1.0]);
+    assert_eq!(pipeline.stage_mut(c).output(0).unwrap(), [1.0]);
+}
+
+/// Integers do not pass between stages as floats: the bits of one are
+/// another number as the other.
+#[test]
+fn integers_do_not_connect() {
+    let devices = heteroneura::devices();
+    for device in devices.iter() {
+        let mut ids = Graph::new();
+        let id = ids.input_u32("id", &[1, 1]);
+        ids.set_outputs(vec![id]);
+        let mut plan = Plan::new();
+        let a = plan.stage("a", ids, device);
+        let b = plan.stage("b", relu(), &devices.cpu());
+        plan.connect(a.output(0), b.input("x"));
+        match plan.build() {
+            Err(Error::Plan { reason }) => {
+                assert!(
+                    reason.contains("a.0 -> b.x: the output is of integers"),
+                    "{reason}"
+                )
+            }
+            other => panic!("{device}: {:?}", other.map(|pipeline| pipeline.to_string())),
+        }
+    }
+}

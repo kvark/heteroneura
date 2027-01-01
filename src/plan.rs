@@ -4,12 +4,16 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Condvar, Mutex, MutexGuard},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Condvar, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use meganeura::graph::{DType, Graph, Op};
 
-use crate::{Device, Error, Stage, StageOptions};
+use crate::{Device, Error, Stage, StageOptions, engine::panic_message};
 
 /// A stage of a [`Plan`], and of the [`Pipeline`] built from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -142,6 +146,11 @@ impl Plan {
             "{}.{} -> {}.{}",
             source.name, from.index, target.name, to.name
         );
+        // Values pass between stages as floats: an integer read as one
+        // would be another number.
+        if output.dtype != DType::F32 {
+            return Err(format!("{link}: the output is of integers"));
+        }
         if input.ty.dtype != DType::F32 {
             return Err(format!("{link}: the input is of integers"));
         }
@@ -156,8 +165,8 @@ impl Plan {
 
     /// Compiles every stage for its device, in the order they were added.
     /// The first that its device does not take is the error, as is a
-    /// connection between what is not there, of different sizes, a second
-    /// one to an input, or a circle of them.
+    /// connection between what is not there, of different sizes, of
+    /// integers, a second one to an input, or a circle of them.
     pub fn build(self) -> Result<Pipeline, Error> {
         let order = self.order()?;
         (self.pipeline(&vec![0; self.stages.len()], &order)).map_err(|(_, error)| error)
@@ -220,15 +229,30 @@ impl Plan {
                 .map_err(|error| (index, error))?;
             stages.push(Mutex::new(stage));
         }
+        // An output that several inputs read is written once.
+        let mut sources = Vec::<Source>::new();
         let links = (self.links.iter())
-            .map(|&(from, ref to)| Link {
-                from,
-                to: to.clone(),
-                values: Mutex::new(Values::default()),
+            .map(|&(from, ref to)| {
+                let source = (sources.iter().position(|source| source.from == from))
+                    .unwrap_or_else(|| {
+                        sources.push(Source {
+                            from,
+                            written: Mutex::new(Written::default()),
+                        });
+                        sources.len() - 1
+                    });
+                Link {
+                    from,
+                    source,
+                    to: to.clone(),
+                    taken: AtomicU64::new(0),
+                }
             })
             .collect();
         Ok(Pipeline {
             stages,
+            names: self.stages.iter().map(|s| s.name.clone()).collect(),
+            sources,
             links,
             order: order.to_vec(),
         })
@@ -256,18 +280,31 @@ impl fmt::Display for Plan {
     }
 }
 
-/// The values of a link, on their way through the host.
+/// What a stage wrote to an output last, on its way through the host.
 #[derive(Default)]
-struct Values {
+struct Written {
     data: Vec<f32>,
-    /// Whether the stage they are for has yet to read them.
-    fresh: bool,
+    /// How many times the output was written: 0 before the first.
+    version: u64,
+    /// Whether the stage failed a run since: the values are then of a run
+    /// before the one that was asked for.
+    failed: bool,
+}
+
+/// An output of a stage that inputs are connected to.
+struct Source {
+    from: Output,
+    written: Mutex<Written>,
 }
 
 struct Link {
     from: Output,
+    /// The one of the pipeline's sources that is `from`.
+    source: usize,
     to: Input,
-    values: Mutex<Values>,
+    /// The version of what was written that the input holds: 0 for none.
+    /// Read and written under the lock of the input's stage.
+    taken: AtomicU64,
 }
 
 /// How a stage of a run ended.
@@ -283,6 +320,9 @@ enum Done {
 /// no stage moves, and a stage that fails is an error of the run.
 pub struct Pipeline {
     stages: Vec<Mutex<Stage>>,
+    /// The names of the stages, to tell of one that another thread has.
+    names: Vec<String>,
+    sources: Vec<Source>,
     links: Vec<Link>,
     /// The stages, each after those it reads from.
     order: Vec<usize>,
@@ -304,7 +344,7 @@ impl Pipeline {
     /// stages of the pipeline. A run of this stage waits for the lock to
     /// be dropped: do not hold it over a run that includes the stage.
     pub fn lock(&self, id: StageId) -> MutexGuard<'_, Stage> {
-        (self.stages[id.0].lock()).unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.stages[id.0])
     }
 
     /// The stage of a name.
@@ -325,7 +365,9 @@ impl Pipeline {
     /// Runs the stages of `ids` once, as [`Self::run`] does. A stage reads
     /// what the stages it is connected to wrote last, whether they are in
     /// this run or were in one before: a decoder runs for each token over
-    /// what an encoder wrote once.
+    /// what an encoder wrote once. It is an error, [`Error::Unfed`], for
+    /// one of them to have written nothing yet, or to have failed since
+    /// it wrote.
     ///
     /// Threads may run parts of a pipeline at once, each at its own rate:
     /// a decoder for every token of one piece of audio, in one thread,
@@ -343,7 +385,8 @@ impl Pipeline {
     /// Runs the stages of `ids` once more over what they read before, as
     /// [`Self::run_only`] does but for this: what stages outside this run
     /// wrote since is left for a later `run_only`. A stage that another
-    /// thread feeds goes on with what it has.
+    /// thread feeds goes on with what it has, which is an error,
+    /// [`Error::Unfed`], if it has read nothing yet.
     pub fn run_again(&self, ids: &[StageId]) -> Result<(), Error> {
         self.run_stages(ids, true)
     }
@@ -373,6 +416,8 @@ impl Pipeline {
                         scope.spawn(move || run.stage(stage))
                     })
                     .collect();
+                // A stage that panics is an error of its own thread: what
+                // is left to panic here is this file.
                 (threads.into_iter())
                     .map(|thread| {
                         thread
@@ -386,6 +431,14 @@ impl Pipeline {
         // one that was not fed is no failure of its own.
         results.into_iter().collect()
     }
+}
+
+/// What a mutex holds, whether or not a thread panicked with it: a stage
+/// that panics is an error of its run, and the rest goes on.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// A run of some stages of a pipeline.
@@ -407,22 +460,52 @@ impl Run<'_> {
             .filter(|link| link.to.stage.0 == index && self.running[link.from.stage.0])
             .map(|link| link.from.stage.0)
             .collect();
-        let mut done = self.done.lock().unwrap();
+        let mut done = lock(&self.done);
         while sources.iter().any(|&source| done[source] == Done::Not) {
-            done = self.changed.wait(done).unwrap();
+            done = (self.changed.wait(done)).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         let fed = sources.iter().all(|&source| done[source] == Done::Well);
         drop(done);
 
         // A stage that is not fed does not run, and is no error of its own.
-        let result = if fed { self.execute(index) } else { Ok(()) };
+        // One that panics is one that failed: the stages that wait for it
+        // are told either way.
+        let result = match fed {
+            true => {
+                catch_unwind(AssertUnwindSafe(|| self.execute(index))).unwrap_or_else(|panic| {
+                    let stage = pipeline.lock(StageId(index));
+                    Err(Error::Run {
+                        stage: pipeline.names[index].clone(),
+                        device: stage.device().name().to_string(),
+                        reason: format!("it panicked: {}", panic_message(panic)),
+                    })
+                })
+            }
+            false => Ok(()),
+        };
+        if result.is_err() {
+            // What the stage wrote before is not of this run.
+            for source in pipeline.sources.iter().filter(|s| s.from.stage.0 == index) {
+                lock(&source.written).failed = true;
+            }
+        }
         let how = match (fed, &result) {
             (true, &Ok(())) => Done::Well,
             _ => Done::Badly,
         };
-        self.done.lock().unwrap()[index] = how;
+        lock(&self.done)[index] = how;
         self.changed.notify_all();
         result
+    }
+
+    /// Why a stage has nothing to read from a link.
+    fn unfed(&self, link: &Link, why: &str) -> Error {
+        let names = &self.pipeline.names;
+        let (from, to) = (&names[link.from.stage.0], &names[link.to.stage.0]);
+        Error::Unfed {
+            link: format!("{from}.{} -> {to}.{}", link.from.index, link.to.name),
+            reason: format!("'{from}' {why}"),
+        }
     }
 
     /// Reads what is connected to a stage, runs it on its device, and
@@ -431,12 +514,24 @@ impl Run<'_> {
         let pipeline = self.pipeline;
         let mut stage = pipeline.lock(StageId(index));
         for link in pipeline.links.iter().filter(|l| l.to.stage.0 == index) {
+            let taken = link.taken.load(Ordering::Relaxed);
             if self.again && !self.running[link.from.stage.0] {
+                if taken == 0 {
+                    return Err(self.unfed(link, "was not read from before this run"));
+                }
                 continue;
             }
-            let mut values = link.values.lock().unwrap();
-            if std::mem::take(&mut values.fresh) {
-                stage.set_input(&link.to.name, &values.data)?;
+            let written = lock(&pipeline.sources[link.source].written);
+            if written.failed {
+                return Err(self.unfed(link, "failed since it wrote"));
+            }
+            if written.version == 0 {
+                return Err(self.unfed(link, "has not run yet"));
+            }
+            // The input holds the values until others are written.
+            if written.version != taken {
+                stage.set_input(&link.to.name, &written.data)?;
+                link.taken.store(written.version, Ordering::Relaxed);
             }
         }
         {
@@ -444,12 +539,13 @@ impl Run<'_> {
             let _busy = device.occupy();
             stage.run()?;
         }
-        for link in pipeline.links.iter().filter(|l| l.from.stage.0 == index) {
-            let mut values = link.values.lock().unwrap();
-            let len = stage.outputs()[link.from.index].iter().product();
-            values.data.resize(len, 0.0);
-            stage.read_output(link.from.index, &mut values.data)?;
-            values.fresh = true;
+        for source in pipeline.sources.iter().filter(|s| s.from.stage.0 == index) {
+            let mut written = lock(&source.written);
+            let len = stage.outputs()[source.from.index].iter().product();
+            written.data.resize(len, 0.0);
+            stage.read_output(source.from.index, &mut written.data)?;
+            written.version += 1;
+            written.failed = false;
         }
         Ok(())
     }

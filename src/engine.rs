@@ -33,7 +33,7 @@ pub(crate) trait Engine: Send {
 }
 
 /// What a panic said.
-fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
     if let Some(message) = panic.downcast_ref::<String>() {
         return message.clone();
     }

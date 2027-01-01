@@ -64,20 +64,39 @@ pub struct Dealt {
 /// part of the inputs. The devices and their precisions are named, as
 /// those of any stage, and a replica that fails is an error of the run:
 /// its inputs do not go to another.
+///
+/// The inputs are items that do not depend on each other: a graph that
+/// keeps a cache from one run to the next is refused, since what it
+/// returns for an input would depend on which replica had the ones before.
 pub struct Replicas {
     stages: Vec<Stage>,
 }
 
 impl Replicas {
     /// Compiles `graph` for each device of `on`, in order: the first that
-    /// does not take it is the error.
+    /// does not take it is the error, as are no device at all and a graph
+    /// that writes caches.
     pub fn new(name: &str, graph: &Graph, on: &[(Device, StageOptions)]) -> Result<Self, Error> {
+        if on.is_empty() {
+            return Err(Error::Plan {
+                reason: format!("'{name}' has no device to be a replica on"),
+            });
+        }
         let stages: Result<Vec<Stage>, Error> = (on.iter().enumerate())
             .map(|(index, &(ref device, options))| {
                 Stage::new(&format!("{name}.{index}"), graph, device, options)
             })
             .collect();
-        Ok(Self { stages: stages? })
+        let stages = stages?;
+        if let Some(cache) = stages[0].caches().first() {
+            return Err(Error::Plan {
+                reason: format!(
+                    "'{name}' keeps the cache '{cache}' between runs, and replicas are \
+                     for inputs that do not depend on each other"
+                ),
+            });
+        }
+        Ok(Self { stages })
     }
 
     /// The replicas, in the order of their devices.
@@ -100,19 +119,23 @@ impl Replicas {
         (self.stages.iter_mut()).try_for_each(|stage| stage.set_input(name, data))
     }
 
-    /// Runs every replica on `item` again and again for `time`, all at
-    /// once, as they run when inputs are dealt: the count of runs of
-    /// each. These are the shares that keep every replica as busy as the
-    /// others, measured and not estimated.
+    /// Puts every replica through `item` again and again for `time`, all
+    /// at once, as [`Self::run`] does with the inputs it deals: the input
+    /// written, the run, the first output read. The count of items of each
+    /// replica is returned. These are the shares that keep every replica
+    /// as busy as the others, measured and not estimated; a replica too
+    /// slow to be worth its share of the machine may be given a share of
+    /// zero.
     pub fn rates(
         &mut self,
         input: &str,
         item: &[f32],
         time: Duration,
     ) -> Result<Vec<usize>, Error> {
-        self.set_input(input, item)?;
         // What a device compiles late is not counted.
-        self.stages.iter_mut().try_for_each(run)?;
+        for stage in &mut self.stages {
+            run(stage, input, item)?;
+        }
         let start = Barrier::new(self.stages.len());
         let failed = AtomicBool::new(false);
         let counts: Vec<Result<usize, Error>> = std::thread::scope(|scope| {
@@ -124,7 +147,8 @@ impl Replicas {
                         let begin = Instant::now();
                         let mut count = 0;
                         while begin.elapsed() < time && !failed.load(Ordering::Relaxed) {
-                            run(stage).inspect_err(|_| failed.store(true, Ordering::Relaxed))?;
+                            run(stage, input, item)
+                                .inspect_err(|_| failed.store(true, Ordering::Relaxed))?;
                             count += 1;
                         }
                         Ok(count)
@@ -175,9 +199,7 @@ impl Replicas {
                             let Some(item) = item.filter(|&item| item < items.len()) else {
                                 break;
                             };
-                            let output = (stage.set_input(input, items[item]))
-                                .and_then(|()| run(stage))
-                                .and_then(|()| stage.output(0))
+                            let output = run(stage, input, items[item])
                                 .inspect_err(|_| failed.store(true, Ordering::Relaxed))?;
                             done.push((item, output));
                         }
@@ -199,11 +221,16 @@ impl Replicas {
     }
 }
 
-/// One run of a stage, in its turn on its device.
-fn run(stage: &mut Stage) -> Result<(), Error> {
-    let device = stage.device().clone();
-    let _turn = device.occupy();
-    stage.run()
+/// An item through a stage: its input written, a run in the stage's turn
+/// on its device, and the first output read.
+fn run(stage: &mut Stage, input: &str, item: &[f32]) -> Result<Vec<f32>, Error> {
+    stage.set_input(input, item)?;
+    {
+        let device = stage.device().clone();
+        let _turn = device.occupy();
+        stage.run()?;
+    }
+    stage.output(0)
 }
 
 fn join<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {

@@ -179,4 +179,26 @@ fn replicas_that_do_not_hold_are_errors() {
         Err(other) => panic!("{other}"),
         Ok(_) => panic!("the CPU computed in f16"),
     }
+
+    // No device, and a graph whose runs depend on those before.
+    match Replicas::new("model", &graph(), &[]) {
+        Err(Error::Plan { reason }) => assert!(reason.contains("no device"), "{reason}"),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("replicas on no device"),
+    }
+    let mut cached = Graph::new();
+    let x = cached.input("x", &[1, WIDTH]);
+    let position = cached.input_u32("position", &[1]);
+    let cache = cached.parameter("cache", &[4, WIDTH]);
+    let written = cached.cache_write(x, cache, position);
+    cached.set_outputs(vec![written]);
+    match Replicas::new(
+        "model",
+        &cached,
+        &[(devices.cpu(), StageOptions::default())],
+    ) {
+        Err(Error::Plan { reason }) => assert!(reason.contains("'cache'"), "{reason}"),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("replicas of a graph with a cache"),
+    }
 }

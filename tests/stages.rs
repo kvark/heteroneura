@@ -306,3 +306,25 @@ fn convolutions_match_reference() {
         }
     }
 }
+
+/// A parameter that is an output reads back as it was stored, whatever
+/// else reads it: a product would have it stored transposed.
+#[test]
+fn parameters_that_are_outputs_read_as_stored() {
+    let _machine = machine();
+    let mut g = Graph::new();
+    let x = g.input("x", &[1, 2]);
+    let w = g.parameter("w", &[2, 3]);
+    let y = g.matmul(x, w);
+    g.set_outputs(vec![y, w]);
+    let weights = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    for (device, precision) in placements() {
+        let mut stage = stage(&g, &device, precision);
+        stage.set_parameter("w", &weights).unwrap();
+        stage.set_input("x", &[1.0, 1.0]).unwrap();
+        stage.run().unwrap();
+        let place = format!("{device} in {precision}");
+        assert_eq!(stage.output(0).unwrap(), [5.0, 7.0, 9.0], "{place}");
+        assert_eq!(stage.output(1).unwrap(), weights, "{place}");
+    }
+}
