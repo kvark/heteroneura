@@ -1,0 +1,42 @@
+[package]
+name = "heteroneura"
+version = "0.1.0"
+authors = ["Dzmitry Malyshau"]
+repository = "https://github.com/kvark/heteroneura"
+categories = ["science"]
+edition = "2024"
+rust-version = "1.92"
+description = "Inference across the GPUs, the NPU and the CPU of one machine"
+license = "MIT"
+
+[lints.rust]
+trivial_numeric_casts = "warn"
+unused_extern_crates = "warn"
+
+[dependencies]
+# Both libraries by revision, so that a build is the same everywhere.
+# Meganeura's is of its main branch. npu's is the head of its PR #66, over
+# #65 and #57, while the mechanisms of PLAN.md ("What the libraries owe")
+# are on their way into it.
+meganeura = { git = "https://github.com/kvark/meganeura", rev = "c60bf7cf6c179c0c356f185dfa1d348abc0855e3" }
+npu = { git = "https://github.com/kvark/npu", rev = "3003290c98b33a92912e2d2c5c15d1991c594f7b" }
+# The GPUs of the machine, as Meganeura's own revision of Blade lists them.
+blade-graphics = { version = "0.9", git = "https://github.com/kvark/blade", rev = "1c7ed041cb24b707ed84fb986df366e36425989c" }
+log = "0.4"
+
+[dev-dependencies]
+# The models that the tests and the examples run.
+meganeura = { git = "https://github.com/kvark/meganeura", rev = "c60bf7cf6c179c0c356f185dfa1d348abc0855e3", features = ["models"] }
+env_logger = "0.11"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+
+# The tests run whole models against a reference in `f64`: unoptimized,
+# they take many minutes.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test]
+opt-level = 3
